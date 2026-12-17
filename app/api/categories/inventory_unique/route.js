@@ -35,7 +35,7 @@ export async function GET() {
         }
     const client = await clientPromise
     const db = client.db(process.env.MONGODB_NAME || "hotel_pos");
-    const categories = await db.collection("inventory").find({}).distinct("category")
+    const categories = await db.collection("inventory").distinct("category")
     return Response.json(categories)
   } catch (error) {
     return Response.json({ error: "Failed to fetch inventory categories" }, { status: 500 })

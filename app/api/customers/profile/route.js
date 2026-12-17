@@ -8,12 +8,6 @@ const secret = new TextEncoder().encode(process.env.JWT_SECRET);
 const canManagePermissions = (role, isSuperAdmin) =>
   role === "superadmin" || isSuperAdmin;
 
-export async function GET() {
-  try {
-  }catch(error){
-    return Response.json({ error: "Failed to fetch customer profile" }, { status: 500 });
-  }
-}
 export async function POST(request) {
   try {
      // 🔐 Decode JWT
