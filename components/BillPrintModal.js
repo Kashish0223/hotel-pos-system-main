@@ -1297,7 +1297,7 @@ export default function OrderEntry() {
 
                 <div className="flex mt-3 justify-between items-center space-x-2">
                   <div className="flex gap-2">
-                    {["cash", "card", "online", "room"].map((method) => (
+                    {["cash", "card", "online"].map((method) => (
                       <button
                         key={method}
                         type="button"
@@ -1308,23 +1308,12 @@ export default function OrderEntry() {
                             : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
                         }`}
                       >
-                        {method === "cash" ? "Cash" : method === "card" ? "Card" : method === "room" ? "Room" : "Online"}
+                        {method === "cash" ? "Cash" : method === "card" ? "Card" : "Online"}
                       </button>
                     ))}
                   </div>
                 </div>
 
-                <div className="mt-2 mb-5">
-                  {paymentMethod === "room" && orderType !== "room-service" && (
-                    <input
-                      type="text"
-                      placeholder="Room Number"
-                      value={customerInfo.room}
-                      onChange={(e) => setCustomerInfo({ ...customerInfo, room: e.target.value })}
-                      className="w-full px-3 py-1 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-400 placeholder:text-sm text-sm"
-                    />
-                  )}
-                </div>
               </div>
             ) : (
               <>

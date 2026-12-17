@@ -55,7 +55,7 @@ export default function OrderEntry() {
   const [addedTax, setAddedTax] = useState(0);
   const [onlyTax, setOnlyTax] = useState(0);
   const [searchTerm, setSearchTerm] = useState("");
-  const [paymentMethod, setPaymentMethod] = useState("pending");
+  const [paymentMethod, setPaymentMethod] = useState("");
   const [tableNumber, setTableNumber] = useState("A1");
   const [covers, setCovers] = useState("5");
   const [itemType, setItemType] = useState("all");
@@ -1790,6 +1790,16 @@ useEffect(() => {
         return;
       }
 
+      if (!paymentMethod) {
+        showAlert(
+          "warning",
+          "Payment Method Required",
+          "Please select Cash or Online before placing the order.",
+          [{ text: "OK" }]
+        );
+        return;
+      }
+
       setShowLoader(true);
 
       try {
@@ -2391,7 +2401,7 @@ console.log("Push response status:", pushRes.status, pushRes.ok ? "OK" : "Failed
                 </div>
                 <div className="flex mt-3 justify-between items-center space-x-2">
                   <div className="flex gap-2">
-                    {["pending", "cash", "online", "room"].map((method) => (
+                    {["cash", "online"].map((method) => (
                       <div key={method} className="relative">
                         <button
                           type="button"
@@ -2412,15 +2422,7 @@ console.log("Push response status:", pushRes.status, pushRes.ok ? "OK" : "Failed
                               : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
                           }`}
                         >
-                          {method === "pending"
-                            ? "Pending"
-                            : method === "cash"
-                            ? "Cash"
-                            : method === "room"
-                            ? "Room"
-                            : method === "room"
-                            ? "Room"
-                            : "Online"}
+                          {method === "cash" ? "Cash" : "Online"}
                         </button>
 
                         {paymentMethod?.startsWith("online") &&
@@ -2533,22 +2535,6 @@ console.log("Push response status:", pushRes.status, pushRes.ok ? "OK" : "Failed
                           : "Online"}
                       </button>
                     ))} */}
-                <div className="mt-2 mb-5">
-                  {paymentMethod === "room" && orderType !== "room-service" && (
-                    <input
-                      type="text"
-                      placeholder="Room Number"
-                      value={customerInfo.room}
-                      onChange={(e) =>
-                        setCustomerInfo({
-                          ...customerInfo,
-                          room: e.target.value,
-                        })
-                      }
-                      className="w-full px-3 py-1 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-400 placeholder:text-sm text-sm"
-                    />
-                  )}
-                </div>
               </div>
             ) : (
               /* Cart Items */
