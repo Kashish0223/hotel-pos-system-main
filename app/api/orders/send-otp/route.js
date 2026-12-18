@@ -9,7 +9,7 @@ function generateOTP() {
 
 export async function POST(request) {
   try {
-    const { email, orderItems, totalAmount, customerInfo, tableNumber, orderType, source, language,paymentStatus = 'unpaid',
+    const { email, orderItems, totalAmount, customerInfo, tableNumber, tableId, orderType, source, language,paymentStatus = 'unpaid',
   paymentMethod = 'pending',itemTaxes } = await request.json();
 
     // Validate input
@@ -41,6 +41,7 @@ export async function POST(request) {
       totalAmount,
       customerInfo,
       tableNumber,
+      tableId: typeof tableId === "string" ? tableId : null,
       orderType: orderType || "dine-in",
       source: source || "qr-code",
       language: language || "en",
@@ -73,13 +74,15 @@ export async function POST(request) {
       // We'll still store the OTP in the database
     }
 
-    // Include the OTP in the response for development/demo purposes
-    // In production, you would want to remove this
-    return NextResponse.json({ 
-      success: true, 
+    const body = {
+      success: true,
       message: emailSent ? "OTP sent successfully to your email" : "OTP created successfully",
-      // Only include these fields in development mode
-      development: {
+    };
+
+    // The OTP is the only proof the guest owns this email, so it is echoed
+    // back for local development only - never from a production server.
+    if (process.env.NODE_ENV !== "production") {
+      body.development = {
         otp: otp,
         emailSent: emailSent,
         emailError: emailError ? {
@@ -87,8 +90,10 @@ export async function POST(request) {
           code: emailError.code,
           response: emailError.response
         } : null
-      }
-    });
+      };
+    }
+
+    return NextResponse.json(body);
   } catch (error) {
     console.error("Error sending OTP:", error);
     return NextResponse.json(

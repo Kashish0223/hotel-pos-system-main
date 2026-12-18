@@ -3,7 +3,8 @@ import { ObjectId } from "mongodb";
 import { requireFinanceAuth } from "@/lib/finance/guards";
 import { toPaise, formatINR } from "@/lib/finance/money.js";
 import { recordAuditEvent } from "@/lib/finance/audit.js";
-import { withIdempotency } from "@/lib/finance/idempotency.js";
+import { idempotencyResponse, withIdempotency } from "@/lib/finance/idempotency.js";
+import { tenderBucket } from "@/lib/finance/tenders.js";
 import {
   calculateSessionReconciliation,
   calculateDenominationsPaise
@@ -25,7 +26,7 @@ export async function POST(request) {
     const body = await request.json();
     const idempotencyKey = request.headers.get("x-idempotency-key");
 
-    return withIdempotency(idempotencyKey, body, async () => {
+    const result = await withIdempotency(idempotencyKey, body, async () => {
       const db = await getDatabase();
       const sessionIdStr = body.sessionId;
 
@@ -93,7 +94,7 @@ export async function POST(request) {
       let cardSalesPaise = 0;
 
       payments.forEach(p => {
-        const tender = String(p.tender || "").toLowerCase();
+        const tender = tenderBucket(p.tender); // older "creditcard" etc. count as card
         const amt = p.amountPaise || 0;
         if (tender === "cash") cashSalesPaise += amt;
         else if (tender === "upi") upiSalesPaise += amt;
@@ -197,6 +198,7 @@ export async function POST(request) {
         }
       };
     });
+    return idempotencyResponse(result);
 
   } catch (error) {
     console.error("POST /api/finance/sessions/close error:", error);

@@ -172,7 +172,7 @@ export default function FeedbackQRGenerator() {
 //     onClick={() => {
 //       const link = document.createElement('a');
 //       link.href = feedbackQR;
-//       link.download = 'feedback-qr-aju.png';
+//       link.download = 'feedback-qr.png';
 //       link.click();
 //     }}
 //   >

@@ -8,7 +8,9 @@ import {
 } from "@/lib/finance/money";
 import { getNextAtomicSequence } from "@/lib/finance/sequence";
 import { recordAuditEvent } from "@/lib/finance/audit";
-import { withIdempotency } from "@/lib/finance/idempotency";
+import { idempotencyResponse, withIdempotency } from "@/lib/finance/idempotency";
+import { getOrderTableName } from "@/lib/tables/labels";
+import { paymentMethodLabel, tenderTotals, validateTenders } from "@/lib/finance/tenders";
 
 export async function POST(request) {
   try {
@@ -21,7 +23,7 @@ export async function POST(request) {
     const body = await request.json();
     const idempotencyKey = request.headers.get("x-idempotency-key");
 
-    return withIdempotency(idempotencyKey, body, async () => {
+    const result = await withIdempotency(idempotencyKey, body, async () => {
       const db = await getDatabase();
       const {
         orderIds,
@@ -99,15 +101,6 @@ export async function POST(request) {
         };
       }
 
-      // ── Generate unique invoice number atomically ────────────
-      const { formatted: billNumber } = await getNextAtomicSequence(
-        db,
-        "global_invoice_seq",
-        "INV",
-        7,
-        true
-      );
-
       // ── Calculate server-priced lines and totals ─────────────
       const allLines = [];
       const groupedItems = orders.map(order => {
@@ -156,6 +149,40 @@ export async function POST(request) {
       const isComplimentary = paymentMethod === "n/c";
       const grandTotalPaise = isComplimentary ? 0 : calculatedInvoice.grandTotalPaise;
 
+      // Payment taken while billing: a list of tenders (e.g. ₹1000 UPI + ₹600
+      // cash), or the older single paymentMethod with an optional amount.
+      let rawTenders = [];
+      if (!isComplimentary && Array.isArray(body.tenders) && body.tenders.length > 0) {
+        rawTenders = body.tenders;
+      } else if (!isComplimentary && paymentMethod && paymentMethod !== "pending") {
+        const amountPaise = customPaidPaise !== null
+          ? Math.min(grandTotalPaise, Math.round(customPaidPaise))
+          : grandTotalPaise;
+        if (amountPaise > 0) {
+          rawTenders = [{ method: paymentMethod, amountPaise, referenceNumber, details: tenderDetails }];
+        }
+      }
+
+      let tenders = [];
+      if (rawTenders.length > 0) {
+        const checked = validateTenders(rawTenders, grandTotalPaise);
+        if (checked.error) {
+          return { statusCode: 400, body: { error: checked.error, grandTotalPaise } };
+        }
+        tenders = checked.tenders;
+      }
+
+      // ── Generate unique invoice number atomically ────────────
+      // Taken only after the checks above, so a rejected request leaves no
+      // gap in the invoice sequence.
+      const { formatted: billNumber } = await getNextAtomicSequence(
+        db,
+        "global_invoice_seq",
+        "INV",
+        7,
+        true
+      );
+
       let initialPaidPaise = 0;
       let paymentStatus = "unpaid";
       let isSettled = false;
@@ -163,16 +190,11 @@ export async function POST(request) {
       const now = new Date();
 
       if (isComplimentary) {
-        initialPaidPaise = 0;
         paymentStatus = "paid";
         isSettled = true;
-      } else if (paymentMethod && paymentMethod !== "pending" && paymentMethod !== "") {
-        // Immediate payment tendered at generation time
-        initialPaidPaise = customPaidPaise !== null
-          ? Math.min(grandTotalPaise, Math.round(customPaidPaise))
-          : grandTotalPaise;
-
-        if (initialPaidPaise > 0) {
+      } else if (tenders.length > 0) {
+        // One receipt per tender; the cash drawer counts only the cash ones.
+        for (const tender of tenders) {
           const { formatted: receiptNumber } = await getNextAtomicSequence(
             db,
             "global_receipt_seq",
@@ -180,27 +202,24 @@ export async function POST(request) {
             7,
             true
           );
-
-          const receiptDoc = {
+          paymentsList.push({
             receiptNumber,
             invoiceNumber: billNumber,
-            amountPaise: initialPaidPaise,
-            amountRupees: formatINR(initialPaidPaise),
-            tender: paymentMethod.toLowerCase(),
-            referenceNumber,
-            tenderDetails,
+            amountPaise: tender.amountPaise,
+            amountRupees: formatINR(tender.amountPaise),
+            tender: tender.method,
+            referenceNumber: tender.referenceNumber,
+            tenderDetails: tender.details,
             recordedBy: auth.user.name || "staff",
             recordedById: auth.user.id,
             recordedAt: now,
             createdAt: now
-          };
-
-          paymentsList.push(receiptDoc);
+          });
+          initialPaidPaise += tender.amountPaise;
         }
 
-        const remainingBalancePaise = grandTotalPaise - initialPaidPaise;
-        isSettled = remainingBalancePaise === 0;
-        paymentStatus = isSettled ? "paid" : initialPaidPaise > 0 ? "partially_paid" : "unpaid";
+        isSettled = grandTotalPaise - initialPaidPaise === 0;
+        paymentStatus = isSettled ? "paid" : "partially_paid";
       }
 
       const balanceDuePaise = Math.max(0, grandTotalPaise - initialPaidPaise);
@@ -213,7 +232,9 @@ export async function POST(request) {
         customerName: orders[0]?.customerInfo?.name || "Walk-in Customer",
         customerPhone: orders[0]?.customerInfo?.phone || "",
         customerRoom: orders[0]?.customerInfo?.room || "",
-        customerTable: orders[0]?.customerInfo?.table || orders[0]?.tableNumber || "",
+        customerTable: getOrderTableName(orders[0]),
+        // Kept apart from customerTable so settlements keep matching on the plain table name.
+        customerFloor: orders[0]?.floorName || "",
         orderType: orders[0]?.orderType || "Dine-In",
         groupedItems,
         // Exact integer paise accounting figures
@@ -229,7 +250,7 @@ export async function POST(request) {
         discount: (calculatedInvoice.totalDiscountPaise / 100).toFixed(2),
         totalAmount: (grandTotalPaise / 100).toFixed(2),
         grandTotal: (grandTotalPaise / 100).toFixed(2),
-        paymentMethod: paymentMethod || "pending",
+        paymentMethod: isComplimentary ? "n/c" : tenders.length > 0 ? paymentMethodLabel(tenders) : "pending",
         status: "issued",
         paymentStatus,
         isSettled,
@@ -241,6 +262,7 @@ export async function POST(request) {
           amountPaise: p.amountPaise,
           amount: p.amountRupees,
           referenceNumber: p.referenceNumber,
+          tenderDetails: p.tenderDetails || null,
           recordedAt: p.recordedAt
         })),
         sourceOrdersCount: orders.length,
@@ -275,6 +297,7 @@ export async function POST(request) {
             paymentStatus,
             combinedBill: orders.length > 1,
             paymentMethod: billData.paymentMethod,
+            paymentBreakdown: tenderTotals(paymentsList),
             billPay: isSettled,
             updatedAt: now
           }
@@ -305,6 +328,7 @@ export async function POST(request) {
         }
       };
     });
+    return idempotencyResponse(result);
 
   } catch (error) {
     console.error("Bill generation error:", error);

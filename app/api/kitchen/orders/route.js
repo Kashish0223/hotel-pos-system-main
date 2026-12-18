@@ -44,6 +44,12 @@ export async function GET(request) {
         createdAt: 1,
         orderType: 1,
         specialInstructions: 1,
+        tableNumber: 1,
+        tableId: 1,
+        floorName: 1,
+        "customerInfo.table": 1,
+        "customerInfo.tableNumber": 1,
+        "customerInfo.room": 1,
         items: {
           $map: {
             input: "$items",

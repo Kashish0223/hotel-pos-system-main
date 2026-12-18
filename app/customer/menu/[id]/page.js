@@ -24,6 +24,7 @@ export default function MenuItemDetail() {
   const [showAllergens, setShowAllergens] = useState(false)
   const token = useAuthToken();
   const tableNumber = searchParams.get('table')
+  const tableId = searchParams.get('tableId')
   // console.log(`Table Number: ${tableNumber}`)
     // const tableNumber = searchParams.get("table");
 
@@ -32,6 +33,11 @@ export default function MenuItemDetail() {
       localStorage.setItem("tableNumber", tableNumber);
     }
   }, [tableNumber]);
+
+  // Back to the menu for the same scanned table (by id when the QR had one).
+  const menuUrl = `/customer/menu${
+    tableId ? `?tableId=${encodeURIComponent(tableId)}` : tableNumber ? `?table=${encodeURIComponent(tableNumber)}` : ''
+  }`
 
   const { cart, updateQuantity, addToCart } = useCart();
 
@@ -161,11 +167,11 @@ let qt;
     localStorage.setItem('cart', JSON.stringify(existingCart))
     
     // Navigate back to menu with table parameter
-    router.push(`/customer/menu${tableNumber ? `?table=${tableNumber}` : ''}`)
+    router.push(menuUrl)
   }
 
   const handleBack = () => {
-    router.push(`/customer/menu${tableNumber ? `?table=${tableNumber}` : ''}`)
+    router.push(menuUrl)
   }
 
   if (loading) {

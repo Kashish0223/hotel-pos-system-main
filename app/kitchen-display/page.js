@@ -8,6 +8,15 @@ import { useAuthToken } from "@/lib/useAuthToken";
 // import { hasPermission } from "@/lib/rbac"
 import { useAuth } from "@/lib/auth"
 import { useAlert } from "@/context/AlertContext";
+import { getOrderTableLabel, orderTypeKey } from "@/lib/tables/labels";
+
+// Where the food goes: "First Floor · Table 01", "Room 204", or nothing for takeaway.
+const deliveryLabel = (order) => {
+  const type = orderTypeKey(order);
+  if (type === "room-service") return order.customerInfo?.room ? `Room ${order.customerInfo.room}` : "";
+  if (type === "takeaway") return "";
+  return getOrderTableLabel(order);
+};
 export default function KitchenDisplay() {
   const [orders, setOrders] = useState([])
   const [loading, setLoading] = useState(true)
@@ -389,6 +398,9 @@ useEffect(() => {
                     <div>
                       {/* <h3 className="text-lg font-bold text-gray-900">Order #{order.orderNumber}</h3> */}
                       <h3 className="text-sm font-semibold text-gray-900">Order #{order._id.slice(-6)}</h3>
+                      {deliveryLabel(order) && (
+                        <p className="text-sm font-semibold text-orange-700" data-testid="kds-table">{deliveryLabel(order)}</p>
+                      )}
                       {/* <p className="text-xs text-gray-600">{order.orderType}</p> */}
                       <p className="text-xs text-gray-600">{order.orderType && typeof order.orderType === "object"
     ? order.orderType.en || order.orderType.ja || "Dine-in"

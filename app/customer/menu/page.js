@@ -18,6 +18,7 @@
 
     import localFont from "next/font/local";
     import {useAuthToken} from "@/lib/useAuthToken"
+    import { tableLabel } from "@/lib/tables/labels"
  
 
     const minigap = localFont({
@@ -34,21 +35,25 @@
     export default function CustomerMenu() {
       const searchParams = useSearchParams()
       const router = useRouter()
-      const [tableNumber, setTableNumber] = useState(searchParams.get("table"))
-      // let tableNumber = searchParams.get("table")
-      // console.log(`Table Number: ${tableNumber}`)
-        // const tableNumber = searchParams.get("table");
+      // Current QR labels carry ?tableId=<id>; labels printed before floors carry ?table=<name>.
+      const urlTableId = searchParams.get("tableId")
+      const [tableNumber, setTableNumber] = useState(urlTableId ? null : searchParams.get("table"))
+      const [tableId, setTableId] = useState(urlTableId)
+      const [floorName, setFloorName] = useState(null)
       const token = useAuthToken(); //112233
       const {showAlert} = useAlert();
       useEffect(() => {
         if (tableNumber) {
           localStorage.setItem("tableNumber", tableNumber);
-        } else {
+          if (tableId) localStorage.setItem("tableId", tableId);
+          else localStorage.removeItem("tableId");
+        } else if (!urlTableId) {
           const tn = localStorage.getItem("tableNumber");
           setTableNumber(tn)
+          setTableId(localStorage.getItem("tableId"))
           // console.log(`Got tablenum from local storage: ${tn}`)
         }
-      }, [tableNumber]);
+      }, [tableNumber, tableId]);
 
 
           const { cart, setCart ,addToCart, increaseQuantity, decreaseQuantity, updateQuantity } = useCart();
@@ -82,6 +87,35 @@
       const [pendingOrderData, setPendingOrderData] = useState(null)
       const [isVerifying, setIsVerifying] = useState(false)
       const [tableStatus, setTableStatus] = useState("available")
+
+      // Resolve the scanned table from its saved record, so the guest sees the
+      // right floor and the current names even after staff rename them.
+      const resolvedTableId = useRef(null)
+      useEffect(() => {
+        if (tableId && resolvedTableId.current === tableId) return
+        const ref = tableId
+          ? `tableId=${encodeURIComponent(tableId)}`
+          : tableNumber
+            ? `table=${encodeURIComponent(tableNumber)}`
+            : null
+        if (!ref) return
+        let cancelled = false
+        fetch(`/api/tables/resolve?${ref}`)
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => {
+            const table = data?.table
+            if (cancelled || !table) return
+            resolvedTableId.current = table._id
+            setTableId(table._id)
+            setTableNumber(table.tableNumber)
+            setFloorName(table.floorName)
+            setTableStatus(table.status || "available")
+          })
+          .catch((error) => console.error("Error resolving table:", error))
+        return () => {
+          cancelled = true
+        }
+      }, [tableId, tableNumber])
       const [loading, setLoading] = useState(true)
       const [loadingMore, setLoadingMore] = useState(false)
       const [error, setError] = useState(null)
@@ -709,22 +743,33 @@ const apiCall = useCallback(async (url, options = {}) => {
         checkAllOrdersStatus()
         const intervalId = setInterval(checkAllOrdersStatus, 30000)
         return () => clearInterval(intervalId)
-      }}, [tableNumber, tableStatus]);
+      }}, [tableNumber, tableId, tableStatus]);
 
 
 
       const handleItemClick = useCallback((item) => {
-        const queryParams = tableNumber ? `?table=${tableNumber}` : ''
+        const queryParams = tableId
+          ? `?tableId=${encodeURIComponent(tableId)}`
+          : tableNumber ? `?table=${encodeURIComponent(tableNumber)}` : ''
         router.push(`/customer/menu/${item.id}${queryParams}`)
-      }, [router, tableNumber])
+      }, [router, tableNumber, tableId])
 
+
+      // A scanned table is looked up by id: names can repeat across floors.
+      const findTable = async () => {
+        if (tableId) {
+          const res = await fetch(`/api/tables/resolve?tableId=${encodeURIComponent(tableId)}`)
+          return res.ok ? (await res.json()).table : null
+        }
+        const tables = await apiCall(`/api/tables?tableNumber=${tableNumber}`)
+        return tables && tables.length > 0 ? tables[0] : null
+      }
 
       const checkTableStatus = async () => {
         if (!tableNumber) return;
         try {
-          const tables = await apiCall(`/api/tables?tableNumber=${tableNumber}`)
-          if (tables && tables.length > 0) {
-            const table = tables[0]
+          const table = await findTable()
+          if (table) {
             setTableStatus(table.status || "available")
             return table.status
           }
@@ -739,9 +784,8 @@ const apiCall = useCallback(async (url, options = {}) => {
         if (!tableNumber) return     
 
         try {
-          const tables = await apiCall(`/api/tables?tableNumber=${tableNumber}`)
-          if (tables && tables.length > 0) {
-            const table = tables[0]
+          const table = await findTable()
+          if (table) {
             await apiCall(`/api/tables/${table._id}`, {
               method: "PATCH",
               body: JSON.stringify({ status }),
@@ -828,7 +872,8 @@ const apiCall = useCallback(async (url, options = {}) => {
 
         // if (!customerEmail) return []
         try {
-          const orders = await apiCall(`/api/orders?tableNumber=${encodeURIComponent(tableNumber)}&history=true${emailParam}`)
+          const tableIdParam = tableId ? `&tableId=${encodeURIComponent(tableId)}` : '';
+          const orders = await apiCall(`/api/orders?tableNumber=${encodeURIComponent(tableNumber)}${tableIdParam}&history=true${emailParam}`)
           // console.log(`Fetched order history: ${JSON.stringify(orders, null, 2)}`)
           // Normalize to shape used in UI
           const orderArray = Array.isArray(orders) ? orders : [];
@@ -1026,6 +1071,7 @@ const confirmedOrders = uniqueOrders.filter(
         totalAmount: Number(getTotalAmount().toFixed(0)) + Number(onlyTax),
         customerInfo,
         tableNumber: customerInfo.tableNumber,
+        tableId,
         orderType: "dine-in",
         source: "qr-code",
         language,
@@ -1499,7 +1545,7 @@ const confirmedOrders = uniqueOrders.filter(
                     {tableNumber && (
                       <div className="mt-4 mb-4 sm:mt-6">
                         <div className="inline-flex items-center px-4 sm:px-6 py-2 bg-black bg-opacity-30 rounded-full border border-amber-400">
-                          <span className="text-amber-300 font-medium text-sm sm:text-base">Table {tableNumber}</span>
+                          <span className="text-amber-300 font-medium text-sm sm:text-base">{tableLabel(tableNumber, floorName)}</span>
                         </div>
                       </div>
                     )}
@@ -1589,7 +1635,7 @@ const confirmedOrders = uniqueOrders.filter(
               {tableNumber && (
                 <div className="mt-4 mb-1 sm:mt-6">
                   <div className="inline-flex items-center px-4 sm:px-6 py-2 bg-black bg-opacity-30 rounded-full border border-amber-400">
-                    <span className="text-amber-300 font-medium text-sm sm:text-base">Table {tableNumber}</span>
+                    <span className="text-amber-300 font-medium text-sm sm:text-base">{tableLabel(tableNumber, floorName)}</span>
                   </div>
                 </div>
               )}
@@ -1876,7 +1922,7 @@ const confirmedOrders = uniqueOrders.filter(
                     <div>
                       <h2 className="text-xl  text-white mb-1">{t.yourOrder}</h2>
                       {tableNumber && (
-                        <p className="text-amber-200 text-sm font-light">Table {tableNumber}</p>
+                        <p className="text-amber-200 text-sm font-light">{tableLabel(tableNumber, floorName)}</p>
                       )}
                     </div>
                     <button 
@@ -1924,7 +1970,7 @@ const confirmedOrders = uniqueOrders.filter(
                   <div className="relative z-10 flex justify-between items-center">
                     <div>
                       <h2 className="text-sm text-white font-medium">{t.completeOrder}</h2>
-                      <p className="text-amber-200 text-xs font-light">Please provide your details (Table {customerInfo.tableNumber})</p>
+                      <p className="text-amber-200 text-xs font-light">Please provide your details ({tableLabel(customerInfo.tableNumber, floorName)})</p>
                     </div>
                     <button
                       onClick={() => {
@@ -2219,7 +2265,7 @@ const confirmedOrders = uniqueOrders.filter(
                       </button>
                     </div>
                   </div>
-                  {tableNumber && <p className="text-xs text-gray-600">Table {tableNumber}</p>}
+                  {tableNumber && <p className="text-xs text-gray-600">{tableLabel(tableNumber, floorName)}</p>}
                 </div>
 
                 <div className="p-3 sm:p-4">

@@ -11,6 +11,8 @@ import {useAlert} from '@/context/AlertContext'
 import {useAuth} from '@/lib/auth'
 import {removeCookie} from "@/lib/cookieHelper"
 import useAuthToken from "@/lib/useAuthToken"
+import { withFloor } from "@/lib/tables/labels"
+import { describeTenders, isSplitPayment } from "@/lib/finance/tenders"
 
 export default function AccountPage() {
   const { language } = useLanguage()
@@ -438,7 +440,9 @@ const authToken = token || localStorage.getItem("token");
         items: order.items?.length || 0,
         orderItems: order.items || [],
         tableNumber: order.tableNumber,
+        floorName: order.floorName,
         paymentMethod: order.paymentMethod,
+        paymentBreakdown: order.paymentBreakdown || [],
         settlementNo: order.settlementNo,
         settledAt: order.settledAt,
         settled: order.settled
@@ -742,14 +746,17 @@ const authToken = token || localStorage.getItem("token");
     let customerName = `${profile.name}`.trim();
     // if (!customerName) customerName = email || 'Customer';
     let customerEmail = profile.email || 'null';
-    let tableNumber = order?.tableNumber || 'null';
+    let tableNumber = withFloor(order?.tableNumber, order?.floorName) || 'null';
     const customerPhone = profile.phone || 'null';
     const customerRoom = order?.customerRoom || 'null';
     const customerTable = order?.customerTable || order?.tableNumber || order?.table || 'null';
     const billNumber = order?.orderNumber || (order?.id ? String(order.id).slice(-6) : 'N/A');
     const createdAt = order?.date || order?.createdAt || new Date().toISOString();
     const orderType = order?.orderType || 'Dine-in';
-    const paymentMethod = order?.paymentMethod || 'pending';
+    // A split bill reads "Split: UPI ₹1000.00 + Cash ₹600.00" on the guest's invoice.
+    const paymentMethod = isSplitPayment(order?.paymentBreakdown)
+      ? `Split: ${describeTenders(order.paymentBreakdown)}`
+      : order?.paymentMethod || 'pending';
     const settlementNo = order?.settlementNo || 'null';
     const settledAt = order?.settledAt || 'null';
 

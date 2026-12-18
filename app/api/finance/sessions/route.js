@@ -4,8 +4,9 @@ import { requireFinanceAuth } from "@/lib/finance/guards";
 import { toPaise, formatINR } from "@/lib/finance/money.js";
 import { getNextAtomicSequence } from "@/lib/finance/sequence.js";
 import { recordAuditEvent } from "@/lib/finance/audit.js";
-import { withIdempotency } from "@/lib/finance/idempotency.js";
+import { idempotencyResponse, withIdempotency } from "@/lib/finance/idempotency.js";
 import { calculateSessionReconciliation } from "@/lib/finance/sessions.js";
+import { tenderBucket } from "@/lib/finance/tenders.js";
 
 /**
  * POST /api/finance/sessions
@@ -22,7 +23,7 @@ export async function POST(request) {
     const body = await request.json();
     const idempotencyKey = request.headers.get("x-idempotency-key");
 
-    return withIdempotency(idempotencyKey, body, async () => {
+    const result = await withIdempotency(idempotencyKey, body, async () => {
       const db = await getDatabase();
       const registerId = (body.registerId || "DEFAULT_REGISTER").trim().toUpperCase();
 
@@ -106,6 +107,7 @@ export async function POST(request) {
         }
       };
     });
+    return idempotencyResponse(result);
 
   } catch (error) {
     console.error("POST /api/finance/sessions error:", error);
@@ -154,7 +156,7 @@ export async function GET(request) {
       let cardSalesPaise = 0;
 
       payments.forEach(p => {
-        const tender = String(p.tender || "").toLowerCase();
+        const tender = tenderBucket(p.tender); // older "creditcard" etc. count as card
         const amt = p.amountPaise || 0;
         if (tender === "cash") cashSalesPaise += amt;
         else if (tender === "upi") upiSalesPaise += amt;

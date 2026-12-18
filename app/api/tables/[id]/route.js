@@ -1,107 +1,24 @@
 import { getDatabase } from "@/lib/db-config"
 import { ObjectId } from "mongodb"
-import { ROLE_PERMISSIONS } from "@/lib/rbac";
-import { jwtVerify } from "jose";
-import { headers } from "next/headers";
-
-const secret = new TextEncoder().encode(process.env.JWT_SECRET);
-
-const canManagePermissions = (role, isSuperAdmin) =>
-  role === "superadmin" || isSuperAdmin;
+import { TABLE_STATUSES, ensureTableIndexes, toObjectId, updateTable } from "@/lib/tables/floors"
+import { authErrorResponse, invalidBodyResponse, readJsonBody, requireStaff } from "@/lib/tables/route-auth"
 
 
 export const dynamic = "force-dynamic"
 
 export async function PUT(request, { params }) {
-// export async function PUT(request, context) {
+  const auth = await requireStaff("edit_table")
+  if (!auth.authorized) return authErrorResponse(auth)
+
+  const body = await readJsonBody(request)
+  if (!body) return invalidBodyResponse()
+
   try {
-        // 🔐 Decode JWT
-         const headerList = await headers();
-        const authHeader = headerList.get("Authorization");
-    
-        if (!authHeader || !authHeader.startsWith("Bearer ")) {
-          return Response.json({ error: "No token provided" }, { status: 401 });
-        }
-    
-        const token = authHeader.split("Bearer ")[1];
-        let payload;
-        try {
-          const verified = await jwtVerify(token, secret);
-          payload = verified.payload;
-        } catch (e) {
-          console.error("JWT verification failed:", e);
-          return Response.json(
-            { error: "Invalid or expired token" },
-            { status: 401 }
-          );
-        }
-    
-        const tokenRole = payload.role;
-        const tokenPermissions = Array.isArray(payload.permissions)
-          ? payload.permissions
-          : [];
-        const isSuperAdmin = payload.isSuperAdmin || false;
-    
-        if (!tokenRole)
-          return Response.json(
-            { error: "Invalid token (missing role)" },
-            { status: 401 }
-          );
-           
+    const { id } = await params
     const db = await getDatabase()
-    const data = await request.json()
-    // const { id } = params
-
-    const resolvedParams = await params
-    const id = resolvedParams.id
-
-    // Validate requested permissions (only if not SuperAdmin)
-        if (!(tokenRole === "superadmin" || isSuperAdmin)) {
-          const requestedPermissions = Array.isArray(data.permissions)
-            ? data.permissions
-            : [];
-          const forbidden = requestedPermissions.filter(
-            (p) => !tokenPermissions.includes(p)
-          );
-          if (forbidden.length > 0) {
-            return Response.json(
-              {
-                error: `Permission mismatch: You don't have permission: ${forbidden.join(
-                  ", "
-                )}`,
-              },
-              { status: 403 }
-            );
-          }
-        }
-    
-        // Assign default permissions
-        const defaultPermissions = ROLE_PERMISSIONS[data.role] || [];
-        let finalPermissions = defaultPermissions.filter((p) => p !== "*");
-    
-        // Merge custom permissions if allowed
-        if (Array.isArray(data.permissions) && data.permissions.length > 0) {
-          if (!canManagePermissions(tokenRole, isSuperAdmin)) {
-            return Response.json(
-              { error: "Only SuperAdmin can assign or modify permissions" },
-              { status: 403 }
-            );
-          }
-          finalPermissions = [
-            ...new Set([...finalPermissions, ...data.permissions]),
-          ];
-        }
-    await db.collection("tables").updateOne(
-      { _id: new ObjectId(id) },
-      {
-        $set: {
-          ...data,
-          updatedAt: new Date(),
-        },
-      },
-    )
-
-    return Response.json({ success: true })
+    await ensureTableIndexes(db)
+    const { status, body: result } = await updateTable(db, id, body)
+    return Response.json(result, { status })
   } catch (error) {
     console.error("Error updating table:", error)
     return Response.json({ error: "Failed to update table" }, { status: 500 })
@@ -109,12 +26,18 @@ export async function PUT(request, { params }) {
 }
 
 export async function DELETE(request, { params }) {
+  const auth = await requireStaff("delete_table")
+  if (!auth.authorized) return authErrorResponse(auth)
+
   try {
     const db = await getDatabase()
     const resolvedParams = await params
-    const id = resolvedParams.id
+    const id = toObjectId(resolvedParams.id)
+    if (!id) {
+      return Response.json({ error: "Invalid table id" }, { status: 400 })
+    }
 
-    await db.collection("tables").deleteOne({ _id: new ObjectId(id) })
+    await db.collection("tables").deleteOne({ _id: id })
 
     return Response.json({ success: true })
   } catch (error) {
@@ -131,7 +54,7 @@ export async function GET(request, { params }) {
     const id = resolvedParams.id
 
     const table = await db.collection("tables").findOne({ _id: new ObjectId(id) })
-    
+
     if (!table) {
       return Response.json({ error: "Table not found" }, { status: 404 })
     }
@@ -143,20 +66,27 @@ export async function GET(request, { params }) {
   }
 }
 
+// The guest menu marks its table occupied/available. That is all this route
+// may change; names and floors go through the staff routes.
 export async function PATCH(request, { params }) {
   try {
-    const db = await getDatabase()
-    const data = await request.json()
-    // const { id } = params
-    const resolvedParams = await params
-    const id = resolvedParams.id
+    const data = await readJsonBody(request)
+    if (!data || !TABLE_STATUSES.includes(data.status)) {
+      return Response.json({ error: "Only a valid table status can be updated here" }, { status: 400 })
+    }
 
-    // Only update the fields provided in the request
+    const resolvedParams = await params
+    const id = toObjectId(resolvedParams.id)
+    if (!id) {
+      return Response.json({ error: "Invalid table id" }, { status: 400 })
+    }
+
+    const db = await getDatabase()
     await db.collection("tables").updateOne(
-      { _id: new ObjectId(id) },
+      { _id: id },
       {
         $set: {
-          ...data,
+          status: data.status,
           updatedAt: new Date(),
         },
       },

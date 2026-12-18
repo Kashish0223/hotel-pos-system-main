@@ -1,6 +1,7 @@
 import { getDatabase } from "@/lib/db-config";
 import clientPromise from "@/lib/mongodb";
 import { ObjectId } from "mongodb";
+import { orderTableFields } from "@/lib/tables/floors";
 import { emitEvent } from "@/lib/events";
 import { jwtVerify } from "jose";
 import { headers } from "next/headers";
@@ -210,7 +211,8 @@ export async function PUT(request, { params }) {
     }
 
     // === UPDATE ORDER IN DB ===
-    const { createdAt, _id, ...restData } = data; // Exclude createdAt and _id from updates
+    // The table link (tableId/floorId/floorName) always comes from the table record, never from client fields.
+    const { createdAt, _id, tableId, floorId, floorName, ...restData } = data; // Exclude createdAt and _id from updates
 
     const updateFields = {
       ...restData,
@@ -220,9 +222,27 @@ export async function PUT(request, { params }) {
       updatedAt: new Date(),
     };
 
+    // Table picked from the POS list: relink to that record.
+    const tableLink = await orderTableFields(db, typeof tableId === "string" ? tableId : null);
+    if (tableLink.tableId) {
+      Object.assign(updateFields, tableLink);
+      if (updateFields.customerInfo) {
+        updateFields.customerInfo = { ...updateFields.customerInfo, table: tableLink.tableNumber };
+      }
+    }
+
+    // Staff typed a different table: the old floor no longer applies.
+    const movedTable =
+      !tableLink.tableId &&
+      currentOrder.tableId &&
+      typeof restData.tableNumber === "string" &&
+      restData.tableNumber.trim() !== String(currentOrder.tableNumber || "").trim();
+
     await db.collection("orders").updateOne(
       { _id: orderIdObj },
-      { $set: updateFields }
+      movedTable
+        ? { $set: updateFields, $unset: { tableId: "", floorId: "", floorName: "" } }
+        : { $set: updateFields }
     );
 
     // === SYNC BILL (your original full logic - unchanged) ===

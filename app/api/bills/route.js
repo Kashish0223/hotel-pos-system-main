@@ -27,6 +27,23 @@ export async function GET(request) {
     const db = await getDatabase();
     const { searchParams } = new URL(request.url);
 
+    // One bill by id: the Bills screen loads an order's bill before taking a
+    // payment or issuing a credit note. Same response shape as the list.
+    const id = searchParams.get("id");
+    if (id) {
+      if (!ObjectId.isValid(id)) {
+        return Response.json({ error: "Invalid bill id" }, { status: 400 });
+      }
+      const bill = await db.collection("bills").findOne(
+        { _id: new ObjectId(id) },
+        { projection: { "items.image": 0, "items.extraImages": 0, image: 0, extraImages: 0 } }
+      );
+      if (!bill) {
+        return Response.json({ error: "Bill not found" }, { status: 404 });
+      }
+      return Response.json({ bills: [bill], nextCursor: null, hasMore: false });
+    }
+
     // Read cursor, limit & filter
     const cursor = searchParams.get("cursor");
     const limit = Math.min(parseInt(searchParams.get("limit") || "20", 10), 100);

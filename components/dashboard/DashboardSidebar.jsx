@@ -80,11 +80,6 @@ export default function DashboardSidebar({
       {/* Sidebar Header */}
       <div className={styles.sidebarHeader}>
         <Link href="/" className={styles.sidebarBrand}>
-          <img
-            src="/images/logo.png"
-            alt={restaurantName}
-            className={styles.brandLogo}
-          />
           {!collapsed && (
             <span className={styles.brandName}>{restaurantName}</span>
           )}

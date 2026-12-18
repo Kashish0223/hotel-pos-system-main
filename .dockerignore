@@ -1,0 +1,17 @@
+# Installed and built inside the image, never copied from the host
+node_modules
+.next
+.pnpm-store
+
+# Secrets and local state - must never be baked into an image
+.env
+.env.*
+.mongo_data
+
+# Not needed to build or run the app
+.git
+frontend-skills
+scratch
+docs
+*.md
+npm-debug.log*
