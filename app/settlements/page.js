@@ -20,6 +20,9 @@ import {
 import { useAlert } from "@/context/AlertContext";
 import { useAuth } from "@/lib/auth";
 import { useAuthToken } from "@/lib/useAuthToken";
+import { createIdempotentAction, postWithIdempotency } from "@/lib/finance/idempotent-post";
+import RecordPaymentModal from "@/components/finance/RecordPaymentModal";
+import { describeTenders } from "@/lib/finance/tenders";
 
 export default function Settlements() {
   const { showAlert } = useAlert();
@@ -119,21 +122,22 @@ export default function Settlements() {
     }
   }, [denominations]);
 
+  // One key per intended shift open / cash movement / shift close; see lib/finance/idempotent-post.js.
+  const openShiftAction = useRef(createIdempotentAction());
+  const movementAction = useRef(createIdempotentAction());
+  const closeShiftAction = useRef(createIdempotentAction());
+
   // Handle open shift
   const handleOpenShift = async (e) => {
     e.preventDefault();
     if (!token) return;
     setIsSubmittingOpen(true);
     try {
-      const res = await fetch("/api/finance/sessions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          registerId: openRegisterId,
-          openingFloat: parseFloat(openFloat || "0"),
-          notes: openNotes
-        })
-      });
+      const res = await postWithIdempotency(openShiftAction.current, "/api/finance/sessions", {
+        registerId: openRegisterId,
+        openingFloat: parseFloat(openFloat || "0"),
+        notes: openNotes
+      }, token);
       const json = await res.json();
       if (!res.ok) {
         alert(json.error || "Failed to open shift");
@@ -143,7 +147,7 @@ export default function Settlements() {
       setShowOpenModal(false);
       fetchShiftData();
     } catch (err) {
-      alert("Error opening register shift");
+      alert("Couldn't confirm the shift was opened. Check the connection and press Open Shift again; it won't open twice.");
     } finally {
       setIsSubmittingOpen(false);
     }
@@ -155,17 +159,13 @@ export default function Settlements() {
     if (!activeSession || !token) return;
     setIsSubmittingMovement(true);
     try {
-      const res = await fetch("/api/finance/sessions/movements", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          sessionId: activeSession._id,
-          type: movementType,
-          amount: parseFloat(movementAmount || "0"),
-          reasonCode: movementReason,
-          reasonText: movementRemarks
-        })
-      });
+      const res = await postWithIdempotency(movementAction.current, "/api/finance/sessions/movements", {
+        sessionId: activeSession._id,
+        type: movementType,
+        amount: parseFloat(movementAmount || "0"),
+        reasonCode: movementReason,
+        reasonText: movementRemarks
+      }, token);
       const json = await res.json();
       if (!res.ok) {
         alert(json.error || "Failed to record cash movement");
@@ -177,7 +177,7 @@ export default function Settlements() {
       setMovementRemarks("");
       fetchShiftData();
     } catch (err) {
-      alert("Error recording movement");
+      alert("Couldn't confirm the cash movement. Check the connection and record it again with the same details; it won't be recorded twice.");
     } finally {
       setIsSubmittingMovement(false);
     }
@@ -189,16 +189,12 @@ export default function Settlements() {
     if (!activeSession || !token) return;
     setIsSubmittingClose(true);
     try {
-      const res = await fetch("/api/finance/sessions/close", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          sessionId: activeSession._id,
-          countedCash: parseFloat(countedCash || "0"),
-          denominations,
-          notes: closeNotes
-        })
-      });
+      const res = await postWithIdempotency(closeShiftAction.current, "/api/finance/sessions/close", {
+        sessionId: activeSession._id,
+        countedCash: parseFloat(countedCash || "0"),
+        denominations,
+        notes: closeNotes
+      }, token);
       const json = await res.json();
       if (!res.ok) {
         alert(json.error || "Failed to close shift");
@@ -211,7 +207,7 @@ export default function Settlements() {
       setCloseNotes("");
       fetchShiftData();
     } catch (err) {
-      alert("Error closing shift");
+      alert("Couldn't confirm the shift was closed. Check the connection and press Close Shift again; it won't be closed twice.");
     } finally {
       setIsSubmittingClose(false);
     }
@@ -251,6 +247,28 @@ export default function Settlements() {
     }
   };
 
+  // Bill being paid through the split/custom payment screen.
+  const [payingBill, setPayingBill] = useState(null);
+
+  const handleSplitPaid = (data, tenders) => {
+    const billId = payingBill._id;
+    setPayingBill(null);
+    showAlert(
+      "success",
+      data.isSettled ? "Paid!" : "Part payment recorded",
+      `${describeTenders(tenders)}${data.isSettled ? "" : `\nStill due: ₹${((data.balanceDuePaise || 0) / 100).toFixed(2)}`}`,
+      [{ text: "OK" }]
+    );
+    setData((prev) =>
+      prev.map((item) =>
+        item._id === billId
+          ? { ...item, isSettled: data.isSettled, status: data.isSettled ? "Paid" : item.status, balanceDuePaise: data.balanceDuePaise, paymentMethod: data.paymentMethod }
+          : item
+      )
+    );
+    fetchShiftData(); // drawer totals change with the cash part
+  };
+
   const settleBill = async (billId, paymentMethod) => {
     try {
       const res = await fetch("/api/settlements", {
@@ -260,7 +278,8 @@ export default function Settlements() {
       });
       const result = await res.json();
       if (res.ok && result.success) {
-        showAlert("success", "Paid!", `Paid via ${paymentMethod.toUpperCase()}\nRef: ${result.settlementNo}`, [{ text: "OK" }]);
+        const paid = result.amountPaidPaise !== undefined ? `₹${(result.amountPaidPaise / 100).toFixed(2)} ` : "";
+        showAlert("success", "Paid!", `Paid ${paid}via ${paymentMethod.toUpperCase()}\nRef: ${result.settlementNo}`, [{ text: "OK" }]);
         setData((prev) =>
           prev.map((item) =>
             item.billId === billId || item._id === billId
@@ -550,6 +569,9 @@ export default function Settlements() {
                         </td>
                         <td className="px-6 py-4 text-xs font-bold text-green-600">
                           ₹{Math.round(Number(item.totalAmount || 0))}
+                          {!item.isSettled && item.balanceDuePaise > 0 && Math.round(item.balanceDuePaise / 100) !== Math.round(Number(item.totalAmount || 0)) && (
+                            <div className="text-[11px] font-medium text-amber-700">Due ₹{(item.balanceDuePaise / 100).toFixed(2)}</div>
+                          )}
                         </td>
                         <td className="px-6 py-4">
                           {item.isSettled ? (
@@ -567,8 +589,15 @@ export default function Settlements() {
                               <button onClick={() => settleBill(item.billId || item._id, "upi")} title="UPI">
                                 <FaWallet className="text-blue-600" size={18} />
                               </button>
-                              <button onClick={() => settleBill(item.billId || item._id, "creditcard")} title="Card">
+                              <button onClick={() => settleBill(item.billId || item._id, "card")} title="Card">
                                 <FaCcVisa className="text-purple-600" size={20} />
+                              </button>
+                              <button
+                                onClick={() => setPayingBill(item)}
+                                title="Split payment (e.g. part UPI, part cash)"
+                                className="rounded border border-orange-300 px-2 text-xs font-semibold text-orange-600 hover:bg-orange-50"
+                              >
+                                Split
                               </button>
                             </div>
                           )}
@@ -581,6 +610,15 @@ export default function Settlements() {
             </div>
           )}
         </main>
+
+        {payingBill && (
+          <RecordPaymentModal
+            bill={payingBill}
+            token={token}
+            onClose={() => setPayingBill(null)}
+            onPaid={handleSplitPaid}
+          />
+        )}
 
         {/* MODAL 1: OPEN SHIFT */}
         {showOpenModal && (

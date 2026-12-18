@@ -3,13 +3,30 @@
 import { Suspense, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import './print.css';
+import { getOrderTableName, withFloor } from "@/lib/tables/labels";
+import { createIdempotentAction, postWithIdempotency } from "@/lib/finance/idempotent-post";
+import RecordPaymentModal from "@/components/finance/RecordPaymentModal";
+import PaymentBreakdown from "@/components/finance/PaymentBreakdown";
+import { describeTenders, isSplitPayment, tenderLabel, tenderTotals } from "@/lib/finance/tenders";
+import { restaurantContact } from "@/lib/restaurant-info";
 import { useState, useEffect } from "react"
-    import { Eye, Loader, Printer, X, CreditCard, CheckCircle2, RotateCcw } from "lucide-react";
+    import { Eye, Loader, Printer, X, CreditCard, CheckCircle2, RotateCcw, FileText } from "lucide-react";
     import { ArrowUpDown } from 'lucide-react';
     import { useSearchParams } from "next/navigation";
     import Loading from "./loading.js"
     import {useAuthToken} from "@/lib/useAuthToken"
     import {useAuth} from "@/lib/auth";
+
+    // Numbers as the bill screens expect them, for list rows and single-bill loads.
+    const normalizeBill = (bill) => ({
+      ...bill,
+      itemTaxes: Number(bill.itemTaxes || 0),
+      totalAmount: Number(bill.totalAmount || 0),
+      subtotal: Number(bill.subtotal || 0),
+      discount: Number(bill.discount || 0),
+      grandTotal: Number(bill.totalAmount || 0) - Number(bill.discount || 0),
+      totalTaxAmount: Number(bill.totalTaxAmount || 0),
+    });
 
     export default function BillsManagement() {
       const [bills, setBills] = useState([])
@@ -29,120 +46,83 @@ import { useState, useEffect } from "react"
       const [loadingMore, setLoadingMore] = useState(false);
       const [selectedOrders, setSelectedOrders] = useState([]);
       const [showGenerateModal, setShowGenerateModal] = useState(false);
-      const [selectedPaymentMethod, setSelectedPaymentMethod] = useState(""); // default
+      // After generating: "collect" opens the payment screen, "later" leaves it unpaid, "n/c" is complimentary.
+      const [selectedPaymentMethod, setSelectedPaymentMethod] = useState("collect");
+      // Set while paying a bill that was just generated, so its preview opens afterwards.
+      const previewAfterPayment = useRef(false);
 
       // ── Payment Dialog State ─────────────────────────────────
       const [showPaymentModal, setShowPaymentModal] = useState(false);
       const [paymentTargetBill, setPaymentTargetBill] = useState(null);
-      const [paymentTender, setPaymentTender] = useState("cash");
-      const [paymentAmount, setPaymentAmount] = useState("");
-      const [paymentRef, setPaymentRef] = useState("");
-      const [cashTendered, setCashTendered] = useState("");
-      const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
-      const [isSplitTender, setIsSplitTender] = useState(false);
-      const [splitCashAmount, setSplitCashAmount] = useState("");
-      const [splitUpiAmount, setSplitUpiAmount] = useState("");
-      const [splitUpiRef, setSplitUpiRef] = useState("");
 
       const handleOpenPayment = (bill) => {
         setPaymentTargetBill(bill);
-        const due = bill.balanceDuePaise !== undefined 
-          ? (bill.balanceDuePaise / 100).toFixed(2)
-          : (Number(bill.totalAmount || bill.grandTotal || 0)).toFixed(2);
-        setPaymentAmount(due);
-        setPaymentTender("cash");
-        setPaymentRef("");
-        setCashTendered(due);
-        setIsSplitTender(false);
-        setSplitCashAmount("");
-        setSplitUpiAmount("");
-        setSplitUpiRef("");
         setShowPaymentModal(true);
       };
 
-      const handleSubmitPayment = async (e) => {
-        e?.preventDefault();
-        if (!paymentTargetBill || !token) return;
-        setIsSubmittingPayment(true);
+      // One key per intended credit note / bill; payments carry theirs inside RecordPaymentModal.
+      const creditNoteAction = useRef(createIdempotentAction());
+      const generateBillAction = useRef(createIdempotentAction());
+
+      // Unpaid-tab rows are orders. Payments and credit notes go against the
+      // order's bill, so load it first; an order with no bill yet gets
+      // "Generate Bill" instead.
+      const needsBill = (row) => row.isOrderRow && !row.billId;
+
+      const withBill = async (row, open) => {
+        if (!row.isOrderRow) return open(row);
         try {
-          let payload = {};
-          if (isSplitTender) {
-            const cashAmt = parseFloat(splitCashAmount || "0");
-            const upiAmt = parseFloat(splitUpiAmount || "0");
-            if (cashAmt <= 0 && upiAmt <= 0) {
-              alert("Please enter a valid amount for at least one tender");
-              setIsSubmittingPayment(false);
-              return;
-            }
-            const tenders = [];
-            if (cashAmt > 0) tenders.push({ method: "cash", amountPaise: Math.round(cashAmt * 100) });
-            if (upiAmt > 0) tenders.push({ method: "upi", amountPaise: Math.round(upiAmt * 100), referenceNumber: splitUpiRef });
-            payload = {
-              invoiceId: paymentTargetBill._id,
-              tenders
-            };
-          } else {
-            const amt = parseFloat(paymentAmount || "0");
-            if (amt <= 0) {
-              alert("Please enter a valid payment amount");
-              setIsSubmittingPayment(false);
-              return;
-            }
-            payload = {
-              invoiceId: paymentTargetBill._id,
-              paymentMethod: paymentTender,
-              amount: amt,
-              referenceNumber: paymentRef,
-              tenderDetails: paymentTender === "cash" && cashTendered ? {
-                cashTenderedPaise: Math.round(parseFloat(cashTendered) * 100),
-                changeGivenPaise: Math.max(0, Math.round((parseFloat(cashTendered) - amt) * 100))
-              } : null
-            };
-          }
-
-          const res = await fetch("/api/finance/payments", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`
-            },
-            body: JSON.stringify(payload)
+          const res = await fetch(`/api/bills?id=${encodeURIComponent(row.billId)}`, {
+            headers: { Authorization: `Bearer ${token}` },
           });
-
           const data = await res.json();
-          if (!res.ok) {
-            alert(data.error || "Payment recording failed");
-            setIsSubmittingPayment(false);
-            return;
-          }
-
-          // Refresh active bill if modal is open
-          if (selectedBill && selectedBill._id === paymentTargetBill._id) {
-            setSelectedBill(prev => ({
-              ...prev,
-              balanceDuePaise: data.balanceDuePaise,
-              paymentStatus: data.paymentStatus,
-              status: data.paymentStatus === "paid" ? "Paid" : "Partially Paid",
-              isSettled: data.isSettled,
-              billPay: data.isSettled,
-              paymentsList: [
-                ...(prev.paymentsList || []),
-                ...(data.receipts || [])
-              ]
-            }));
-          }
-
-          setShowPaymentModal(false);
-          if (filter === "paid") {
-            fetchBills(false, null);
-          } else {
-            fetchCustomerData(false, null);
-          }
+          if (!res.ok || !data.bills?.[0]) throw new Error(data.error || "Bill not found");
+          open(normalizeBill(data.bills[0]));
         } catch (err) {
-          console.error("Payment submission error:", err);
-          alert("Failed to submit payment");
-        } finally {
-          setIsSubmittingPayment(false);
+          alert(`Couldn't load this order's bill: ${err.message}`);
+        }
+      };
+
+      const generateBillFor = (row) => {
+        setShowBillModal(false);
+        setSelectedOrders([row._id]);
+        setShowGenerateModal(true);
+      };
+
+      // A payment (single or split) was saved by RecordPaymentModal.
+      const handlePaymentRecorded = (data, tenders) => {
+        const target = paymentTargetBill;
+        if (selectedBill && target && selectedBill._id === target._id) {
+          setSelectedBill(prev => ({
+            ...prev,
+            balanceDuePaise: data.balanceDuePaise,
+            paymentStatus: data.paymentStatus,
+            status: data.paymentStatus === "paid" ? "Paid" : "Partially Paid",
+            isSettled: data.isSettled,
+            billPay: data.isSettled,
+            paymentMethod: data.paymentMethod || prev.paymentMethod,
+            paymentsList: [
+              ...(prev.paymentsList || []),
+              ...(data.receipts || [])
+            ]
+          }));
+        }
+
+        setShowPaymentModal(false);
+        if (previewAfterPayment.current) {
+          previewAfterPayment.current = false;
+          setShowBillModal(true);
+        }
+        const change = tenders.reduce((sum, t) => sum + (t.details?.changeGivenPaise || 0), 0);
+        alert(
+          `Payment recorded: ${describeTenders(tenders)}` +
+          (change > 0 ? `\nReturn ₹${(change / 100).toFixed(2)} change.` : "") +
+          (data.isSettled ? "\nBill fully paid." : `\nStill due: ₹${((data.balanceDuePaise || 0) / 100).toFixed(2)}`)
+        );
+        if (filter === "paid") {
+          fetchBills(false, null);
+        } else {
+          fetchCustomerData(false, null);
         }
       };
 
@@ -190,14 +170,7 @@ import { useState, useEffect } from "react"
             payload.refundTender = { method: creditNoteRefundTender };
           }
 
-          const res = await fetch("/api/finance/credit-notes", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`
-            },
-            body: JSON.stringify(payload)
-          });
+          const res = await postWithIdempotency(creditNoteAction.current, "/api/finance/credit-notes", payload, token);
 
           const data = await res.json();
           if (!res.ok) {
@@ -227,7 +200,7 @@ import { useState, useEffect } from "react"
           }
         } catch (err) {
           console.error("Credit note error:", err);
-          alert("Error issuing credit note");
+          alert("Couldn't confirm the credit note. Check the connection and issue it again with the same details; it won't be issued twice.");
         } finally {
           setIsSubmittingCreditNote(false);
         }
@@ -435,15 +408,7 @@ const fetchBills = async (append = false, cursor = null) => {
     const nextCursorData = data.nextCursor || null;
 
     // Round values (your existing logic)
-    const processedBills = newBills.map(bill => ({
-      ...bill,
-      itemTaxes: Number(bill.itemTaxes || 0),
-      totalAmount: Number(bill.totalAmount || 0),
-      subtotal: Number(bill.subtotal || 0),
-      discount: Number(bill.discount || 0),
-      grandTotal: Number(bill.totalAmount || 0) - Number(bill.discount || 0),
-      totalTaxAmount: Number(bill.totalTaxAmount || 0),
-    }));
+    const processedBills = newBills.map(normalizeBill);
 
     if (append) {
       setBills(prev => {
@@ -491,7 +456,8 @@ if (append) setLoadingMore(true);
       billNumber: `ORD-${String(item._id).slice(-6).toUpperCase()}`,
       customerName: item.customerInfo?.name || "Guest",
       customerPhone: item.customerInfo?.phone || "",
-      customerTable: item.customerInfo?.table || "",
+      customerTable: getOrderTableName(item),
+      customerFloor: item.floorName || "",
       customerRoom: item.customerInfo?.room || "",
       orderType: item.orderType || "Dine-in",
       billPay: item.billPay ?? false,
@@ -501,6 +467,9 @@ if (append) setLoadingMore(true);
       discount: Number(item.discount || 0),
       totalAmount: Number(item.totalAmount || 0),
       items: item.items || [],
+      // These rows are orders, not bills: payments need the order's bill.
+      isOrderRow: true,
+      billId: item.billId ? String(item.billId) : null,
     }));
 
     // Only keep unpaid
@@ -732,32 +701,38 @@ const observerRef = useRef(null);
 
     const generateBillWithPayment = async () => {
   try {
-    const response = await fetch("/api/bills/generate", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ 
-        orderIds: selectedOrders, 
-        paymentMethod: selectedPaymentMethod 
-      }),
-    });
-
-    if (!response.ok) throw new Error("Failed to generate bill");
+    // The bill is created first so the payment screen works from the server's
+    // exact total; payment (single or split) is then taken against it.
+    const response = await postWithIdempotency(
+      generateBillAction.current,
+      "/api/bills/generate",
+      { orderIds: selectedOrders, paymentMethod: selectedPaymentMethod === "n/c" ? "n/c" : "" },
+      token
+    );
 
     const bill = await response.json();
+    if (!response.ok) {
+      alert(bill.error || "Failed to generate bill");
+      return;
+    }
 
-    setSelectedBill(bill);
-    setShowBillModal(true);
-    
+    const generated = normalizeBill(bill);
+    setSelectedBill(generated);
+    if (selectedPaymentMethod === "collect" && generated.balanceDuePaise > 0) {
+      previewAfterPayment.current = true;
+      setPaymentTargetBill(generated);
+      setShowPaymentModal(true);
+    } else {
+      setShowBillModal(true);
+    }
+
     setSelectedOrders([]); // clear selection
     setShowGenerateModal(false);
     fetchCustomerData(false, null); // refresh list
 
   } catch (err) {
     console.error("Bill generation error:", err);
-    alert("Failed to generate bill");
+    alert("Couldn't confirm the bill. Check the connection and generate it again for the same orders; it won't be billed twice.");
   }
 };
 
@@ -787,10 +762,9 @@ const silentPrintBill = useCallback(() => {
   setPrintLoading(true);
 
   const COMPANY_NAME = settings?.general?.restaurantName || "Hotel-POS";
-  const COMPANY_ADDRESS = settings?.general?.address || "S.NO. 414, VILLAGE-JALISANA, TALUKA-MANDAL, DIST-AHMEDABAD 382130 GUJARAT INDIA";
+  const { address: COMPANY_ADDRESS, phone: COMPANY_PHONE } = restaurantContact(settings);
   const COMPANY_GST = settings?.general?.gst || "GSTIN 24AAACI0000A1Z5";
   const COMPANY_FSSAI = settings?.general?.fssai || "";
-  const COMPANY_PHONE = settings?.general?.phone || "951625-62828";
 
   const formatPrice = (val) => Number(val || 0).toFixed(2);
   const formatDateTime = (date) => {
@@ -834,7 +808,7 @@ const silentPrintBill = useCallback(() => {
     <div class="small" style="display: flex; justify-content: space-between; margin: 6px 0;">
       <div style="flex: 1;">
        ${selectedBill.customerName ? `<strong>Customer:</strong> ${selectedBill.customerName}<br>` : ''}
-       ${selectedBill.customerTable ? `<strong>Table:</strong> ${selectedBill.customerTable}<br>` : ''}
+       ${selectedBill.customerTable ? `<strong>Table:</strong> ${withFloor(selectedBill.customerTable, selectedBill.customerFloor)}<br>` : ''}
        ${selectedBill.customerRoom ? `<strong>Room:</strong> ${selectedBill.customerRoom}<br>` : ''}
       </div>
 
@@ -983,16 +957,29 @@ printContent += `
 
   <div class="divider"></div>
 
-  ${selectedBill.paymentMethod ? `
-    <div class="small">
-      Payment Method: <strong>${selectedBill.paymentMethod}</strong>
-    | 
-    ${selectedBill.paymentMethod ? `
- ${selectedBill.paymentMethod.toUpperCase()}
-    ${selectedBill.paymentMethod === "n/c" ? ' (COMPLIMENTARY)' : ''}
-  </div>
-` : ''}
-  ` : ''}
+  ${(() => {
+    // One line per method, e.g. "UPI (Ref 4512) ₹1000.00" and "Cash ₹600.00".
+    const payments = selectedBill.paymentsList || [];
+    if (selectedBill.paymentMethod === "n/c") return `<div class="small bold">COMPLIMENTARY (N/C)</div>`;
+    if (payments.length === 0) {
+      return selectedBill.paymentMethod && selectedBill.paymentMethod !== "pending"
+        ? `<div class="small">Payment Method: <strong>${selectedBill.paymentMethod}</strong></div>`
+        : "";
+    }
+    const paidPaise = payments.reduce((sum, p) => sum + Number(p.amountPaise || 0), 0);
+    const duePaise = selectedBill.balanceDuePaise !== undefined ? Number(selectedBill.balanceDuePaise) : 0;
+    const change = (p) => Number(p.tenderDetails?.changeGivenPaise || 0);
+    return `<div class="totals small">
+      <div class="bold"><span>Paid by${isSplitPayment(payments) ? " (Split payment)" : ""}</span><span></span></div>
+      ${payments.map((p) => `<div><span>${tenderLabel(p.tender)}${p.referenceNumber ? ` (Ref ${p.referenceNumber})` : ""}</span><span>₹${formatPrice(Number(p.amountPaise || 0) / 100)}</span></div>${
+        change(p) > 0
+          ? `<div><span>&nbsp;&nbsp;Received ₹${formatPrice(Number(p.tenderDetails.cashTenderedPaise) / 100)}, change</span><span>₹${formatPrice(change(p) / 100)}</span></div>`
+          : ""
+      }`).join("")}
+      ${payments.length > 1 ? `<div class="bold"><span>Total paid</span><span>₹${formatPrice(paidPaise / 100)}</span></div>` : ""}
+      ${duePaise > 0 ? `<div class="bold"><span>Balance due</span><span>₹${formatPrice(duePaise / 100)}</span></div>` : ""}
+    </div>`;
+  })()}
   <div class="divider"></div>
 
   <div class="center small" style="margin-top:6px;">
@@ -1404,6 +1391,11 @@ const printBill = () => {
                               Unpaid
                             </span>
                           )}
+                          {isSplitPayment(bill.paymentsList) && (
+                            <div className="mt-1 text-[11px] text-gray-600" data-testid="split-summary">
+                              Split: {describeTenders(tenderTotals(bill.paymentsList))}
+                            </div>
+                          )}
                         </td>
                         
                         {/* <td className="px-6 py-4 whitespace-nowrap text-sm font-medium space-x-2">
@@ -1444,10 +1436,21 @@ const printBill = () => {
                           </button>
                         )}
 
-                        {/* Record Payment Button */}
-                        {(!bill.isSettled && (bill.balanceDuePaise === undefined || bill.balanceDuePaise > 0)) && (
+                        {/* Generate Bill (order without a bill) or Record Payment */}
+                        {needsBill(bill) ? (
                           <button
-                            onClick={() => handleOpenPayment(bill)}
+                            onClick={() => generateBillFor(bill)}
+                            className="relative group text-orange-600 hover:text-orange-700 transition-colors"
+                            title="Generate Bill"
+                          >
+                            <FileText size={18} />
+                            <span className="absolute -top-8 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md bg-gray-800 px-2 py-1 text-xs text-white opacity-0 group-hover:opacity-100 group-hover:-translate-y-1 transition-all duration-200">
+                              Generate Bill
+                            </span>
+                          </button>
+                        ) : (!bill.isSettled && (bill.balanceDuePaise === undefined || bill.balanceDuePaise > 0)) && (
+                          <button
+                            onClick={() => withBill(bill, handleOpenPayment)}
                             className="relative group text-green-600 hover:text-green-700 transition-colors"
                             title="Record Payment"
                           >
@@ -1458,9 +1461,10 @@ const printBill = () => {
                           </button>
                         )}
 
-                        {/* Issue Credit Note / Refund Button */}
+                        {/* Issue Credit Note / Refund Button (needs an issued bill) */}
+                        {!needsBill(bill) && (
                         <button
-                          onClick={() => handleOpenCreditNote(bill)}
+                          onClick={() => withBill(bill, handleOpenCreditNote)}
                           className="relative group text-indigo-600 hover:text-indigo-700 transition-colors"
                           title="Issue Credit Note / Refund"
                         >
@@ -1469,6 +1473,7 @@ const printBill = () => {
                             Credit Note
                           </span>
                         </button>
+                        )}
                           {/* <button
                             onClick={() => {
                               setSelectedBill(bill);
@@ -1536,9 +1541,17 @@ const printBill = () => {
           Bill Preview #{selectedBill.billNumber || "N/A"}
         </h2>
         <div className="flex items-center gap-3">
-          {(!selectedBill.isSettled && (selectedBill.balanceDuePaise === undefined || selectedBill.balanceDuePaise > 0)) && (
+          {needsBill(selectedBill) ? (
             <button
-              onClick={() => handleOpenPayment(selectedBill)}
+              onClick={() => generateBillFor(selectedBill)}
+              className="flex items-center gap-2 px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-lg transition-colors font-medium shadow-sm text-sm"
+            >
+              <FileText size={16} />
+              Generate Bill
+            </button>
+          ) : (!selectedBill.isSettled && (selectedBill.balanceDuePaise === undefined || selectedBill.balanceDuePaise > 0)) && (
+            <button
+              onClick={() => withBill(selectedBill, handleOpenPayment)}
               className="flex items-center gap-2 px-4 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg transition-colors font-medium shadow-sm text-sm"
             >
               <CreditCard size={16} />
@@ -1546,13 +1559,15 @@ const printBill = () => {
             </button>
           )}
 
+          {!needsBill(selectedBill) && (
           <button
-            onClick={() => handleOpenCreditNote(selectedBill)}
+            onClick={() => withBill(selectedBill, handleOpenCreditNote)}
             className="flex items-center gap-2 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors font-medium shadow-sm text-sm"
           >
             <RotateCcw size={16} />
             Credit Note
           </button>
+          )}
 
           <button
             onClick={printBill}
@@ -1601,7 +1616,7 @@ const printBill = () => {
             <p className="text-gray-700">{selectedBill.customerName || selectedBill.customerInfo?.name || "Guest"}</p>
             {selectedBill.customerPhone && <p>{selectedBill.customerPhone}</p>}
             {selectedBill.customerRoom && <p>Room: {selectedBill.customerRoom}</p>}
-            {selectedBill.customerTable && <p>Table: {selectedBill.customerTable}</p>}
+            {selectedBill.customerTable && <p>Table: {withFloor(selectedBill.customerTable, selectedBill.customerFloor)}</p>}
           </div>
           <div className="text-right text-sm">
             <p><strong>Bill #:</strong> {selectedBill.billNumber}</p>
@@ -1711,9 +1726,11 @@ const printBill = () => {
         {/* Summary - works for both types */}
         <div className="flex flex-col sm:flex-row justify-between gap-6 mt-8">
           <div className="w-full sm:w-64 border-t border-gray-300 pt-3 text-sm">
-            {selectedBill.paymentMethod && (
+            {selectedBill.paymentsList?.length > 0 ? (
+              <PaymentBreakdown payments={selectedBill.paymentsList} />
+            ) : selectedBill.paymentMethod && (
               <div className="flex justify-between py-1">
-                <p><strong>Payment Method:</strong> {selectedBill.paymentMethod}</p>
+                <p><strong>Payment Method:</strong> {selectedBill.paymentMethod === "n/c" ? "Complimentary (N/C)" : selectedBill.paymentMethod}</p>
               </div>
             )}
           </div>
@@ -1779,7 +1796,7 @@ const printBill = () => {
                   {selectedBill.paymentsList.map((p, idx) => (
                     <tr key={idx} className="hover:bg-gray-50">
                       <td className="py-2 px-3 font-mono font-medium">{p.receiptNumber}</td>
-                      <td className="py-2 px-3 uppercase">{p.tender}</td>
+                      <td className="py-2 px-3">{tenderLabel(p.tender)}</td>
                       <td className="py-2 px-3 text-gray-500">{p.referenceNumber || "-"}</td>
                       <td className="py-2 px-3 text-right font-semibold text-green-700">₹{p.amount || (Number(p.amountPaise)/100).toFixed(2)}</td>
                       <td className="py-2 px-3 text-right text-gray-500">{p.recordedAt ? new Date(p.recordedAt).toLocaleTimeString() : "-"}</td>
@@ -1880,26 +1897,34 @@ const printBill = () => {
         One combined bill will be created.
       </p>
 
-      <div className="mb-6">
-        <label className="block text-sm font-medium text-gray-700 mb-2">
-          Payment Method
-        </label>
-        <select
-          value={selectedPaymentMethod}
-          onChange={(e) => setSelectedPaymentMethod(e.target.value)}
-          className="w-full p-2 border rounded-lg focus:ring-2 focus:ring-orange-500"
-        >
-          <option value="">Select payment</option>
-          <option value="cash">Cash</option>
-          <option value="upi">UPI</option>
-          <option value="creditcard">Credit Card</option>
-          <option value="debitcard">Debit Card</option>
-          <option value="btc">BTC</option>
-          <option value="n/c">N/C</option>
-
-          {/* <option value="Credit"></option> */}
-        </select>
-      </div>
+      <fieldset className="mb-6 space-y-2">
+        <legend className="block text-sm font-medium text-gray-700 mb-2">Payment</legend>
+        {[
+          { value: "collect", label: "Collect payment now", hint: "Cash, UPI, card or a split, e.g. ₹1000 UPI + ₹600 cash" },
+          { value: "later", label: "Bill only, pay later", hint: "Payment can be recorded from the bill" },
+          { value: "n/c", label: "Complimentary (N/C)", hint: "No charge" },
+        ].map((option) => (
+          <label
+            key={option.value}
+            className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${
+              selectedPaymentMethod === option.value ? "border-orange-500 bg-orange-50" : "border-gray-200"
+            }`}
+          >
+            <input
+              type="radio"
+              name="bill-payment"
+              value={option.value}
+              checked={selectedPaymentMethod === option.value}
+              onChange={() => setSelectedPaymentMethod(option.value)}
+              className="mt-1 text-orange-600"
+            />
+            <span>
+              <span className="block text-sm font-medium text-gray-900">{option.label}</span>
+              <span className="block text-xs text-gray-500">{option.hint}</span>
+            </span>
+          </label>
+        ))}
+      </fieldset>
 
       <div className="flex gap-4">
         <button
@@ -1919,172 +1944,20 @@ const printBill = () => {
   </div>
 )}
 
-      {/* Split Payment Modal */}
+      {/* Record Payment (single or split) */}
       {showPaymentModal && paymentTargetBill && (
-        <div className="fixed inset-0 bg-black bg-opacity-60 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl p-6 sm:p-8 max-w-lg w-full shadow-2xl">
-            <div className="flex justify-between items-center mb-4 border-b pb-3">
-              <h2 className="text-xl font-bold text-gray-900">Record Payment</h2>
-              <button onClick={() => setShowPaymentModal(false)} className="text-gray-500 hover:text-gray-700">
-                <X size={20} />
-              </button>
-            </div>
-
-            <div className="bg-gray-50 p-4 rounded-lg mb-5 text-sm">
-              <div className="flex justify-between py-1">
-                <span className="text-gray-600">Invoice:</span>
-                <span className="font-semibold">{paymentTargetBill.billNumber || paymentTargetBill._id}</span>
-              </div>
-              <div className="flex justify-between py-1">
-                <span className="text-gray-600">Customer:</span>
-                <span>{paymentTargetBill.customerName || "Guest"}</span>
-              </div>
-              <div className="flex justify-between py-1 font-bold text-base text-gray-900 border-t mt-2 pt-2">
-                <span>Remaining Due:</span>
-                <span className="text-orange-600">₹{paymentAmount}</span>
-              </div>
-            </div>
-
-            <form onSubmit={handleSubmitPayment} className="space-y-4">
-              <div className="flex items-center gap-3 mb-2">
-                <input
-                  type="checkbox"
-                  id="splitToggle"
-                  checked={isSplitTender}
-                  onChange={(e) => setIsSplitTender(e.target.checked)}
-                  className="rounded text-orange-600"
-                />
-                <label htmlFor="splitToggle" className="text-sm font-medium text-gray-700">
-                  Split Tender (Cash + UPI)
-                </label>
-              </div>
-
-              {!isSplitTender ? (
-                <>
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-600 uppercase mb-1">
-                      Payment Tender
-                    </label>
-                    <select
-                      value={paymentTender}
-                      onChange={(e) => setPaymentTender(e.target.value)}
-                      className="w-full p-2.5 border rounded-lg text-sm bg-white focus:ring-2 focus:ring-orange-500"
-                    >
-                      <option value="cash">Cash</option>
-                      <option value="upi">UPI / QR</option>
-                      <option value="card">Credit / Debit Card</option>
-                      <option value="debtor">Customer Credit / Ledger</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-600 uppercase mb-1">
-                      Amount to Pay (₹)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={paymentAmount}
-                      onChange={(e) => setPaymentAmount(e.target.value)}
-                      className="w-full p-2.5 border rounded-lg text-sm focus:ring-2 focus:ring-orange-500 font-semibold"
-                      required
-                    />
-                  </div>
-
-                  {paymentTender === "cash" && (
-                    <div className="grid grid-cols-2 gap-3 bg-amber-50 p-3 rounded-lg border border-amber-200">
-                      <div>
-                        <label className="block text-xs font-medium text-gray-700 mb-1">Cash Tendered (₹)</label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          value={cashTendered}
-                          onChange={(e) => setCashTendered(e.target.value)}
-                          className="w-full p-2 border rounded text-sm bg-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-gray-700 mb-1">Change Due (₹)</label>
-                        <div className="p-2 font-bold text-sm text-green-700">
-                          ₹{Math.max(0, (parseFloat(cashTendered || "0") - parseFloat(paymentAmount || "0"))).toFixed(2)}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {paymentTender !== "cash" && (
-                    <div>
-                      <label className="block text-xs font-semibold text-gray-600 uppercase mb-1">
-                        Transaction Reference / Auth Code
-                      </label>
-                      <input
-                        type="text"
-                        value={paymentRef}
-                        onChange={(e) => setPaymentRef(e.target.value)}
-                        placeholder="e.g. UPI Ref # or Card Auth Code"
-                        className="w-full p-2.5 border rounded-lg text-sm focus:ring-2 focus:ring-orange-500"
-                      />
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="space-y-3 bg-blue-50 p-3 rounded-lg border border-blue-200">
-                  <p className="text-xs font-medium text-blue-900">Enter amounts for each tender:</p>
-                  <div>
-                    <label className="block text-xs font-medium text-gray-700 mb-1">Cash Amount (₹)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      placeholder="e.g. 300"
-                      value={splitCashAmount}
-                      onChange={(e) => setSplitCashAmount(e.target.value)}
-                      className="w-full p-2 border rounded text-sm bg-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-gray-700 mb-1">UPI Amount (₹)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      placeholder="e.g. 200"
-                      value={splitUpiAmount}
-                      onChange={(e) => setSplitUpiAmount(e.target.value)}
-                      className="w-full p-2 border rounded text-sm bg-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-gray-700 mb-1">UPI Reference #</label>
-                    <input
-                      type="text"
-                      placeholder="UPI Txn ID"
-                      value={splitUpiRef}
-                      onChange={(e) => setSplitUpiRef(e.target.value)}
-                      className="w-full p-2 border rounded text-sm bg-white"
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div className="flex gap-3 pt-3">
-                <button
-                  type="button"
-                  onClick={() => setShowPaymentModal(false)}
-                  className="flex-1 bg-gray-200 text-gray-800 py-2.5 rounded-lg hover:bg-gray-300 font-medium text-sm"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmittingPayment}
-                  className="flex-1 bg-green-600 text-white py-2.5 rounded-lg hover:bg-green-700 font-medium text-sm flex items-center justify-center gap-2"
-                >
-                  {isSubmittingPayment ? <Loader className="animate-spin w-4 h-4" /> : <CheckCircle2 size={16} />}
-                  Confirm Payment
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <RecordPaymentModal
+          bill={paymentTargetBill}
+          token={token}
+          onClose={() => {
+            setShowPaymentModal(false);
+            if (previewAfterPayment.current) {
+              previewAfterPayment.current = false;
+              setShowBillModal(true);
+            }
+          }}
+          onPaid={handlePaymentRecorded}
+        />
       )}
 
       {/* Credit Note & Refund Modal */}

@@ -16,6 +16,9 @@ import { useAlert } from "@/context/AlertContext";
 import { jsPDF } from "jspdf";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import { useAuthToken } from "@/lib/useAuthToken";
+import { getOrderTableName, withFloor } from "@/lib/tables/labels";
+import TableSelect from "@/components/tables/TableSelect";
+import { printKot } from "@/lib/kot";
 // import { subscribeToPush } from '/lib/webhook.js';  
 import {subscribeToPush} from '@/lib/webhook'
 // ---------- SAFE ARRAY HELPER ----------
@@ -56,7 +59,10 @@ export default function OrderEntry() {
   const [onlyTax, setOnlyTax] = useState(0);
   const [searchTerm, setSearchTerm] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("");
-  const [tableNumber, setTableNumber] = useState("A1");
+  const [tableNumber, setTableNumber] = useState("");
+  // Picked from the table list; the server takes the name and floor from it.
+  const [tableId, setTableId] = useState(null);
+  const [tableChoices, setTableChoices] = useState(null); // { floors, tables } once loaded
   const [covers, setCovers] = useState("5");
   const [itemType, setItemType] = useState("all");
   const [selectedCover, setSelectedCover] = useState("1");
@@ -156,7 +162,8 @@ useEffect(() => {
 
       // === Restore Table Number (for dine-in) ===
       if (editData.orderType === "dine-in") {
-        setTableNumber(editData.tableNumber || "A1");
+        setTableNumber(editData.tableNumber || "");
+        setTableId(editData.tableId || null);
       }
 
       // === Enable Edit Mode ===
@@ -219,6 +226,83 @@ useEffect(() => {
     };
     fetchSettings();
   }, [token]);
+
+  // Tables for the picker, grouped by floor. With no tables set up (or if they
+  // can't be loaded) the POS falls back to typing a table number as before.
+  const tablesRequest = useRef(null);
+  const tablesLoadedAt = useRef(0);
+  const loadTableChoices = useCallback(() => {
+    if (!token || tablesRequest.current) return;
+    const headers = { Authorization: `Bearer ${token}` };
+    const getJson = (url) =>
+      fetch(url, { headers }).then((res) => (res.ok ? res.json() : Promise.reject(new Error(`${url} ${res.status}`))));
+    tablesRequest.current = Promise.all([getJson("/api/admin/floors"), getJson("/api/admin/tables?floor=all")])
+      .then(([floorData, tables]) => {
+        tablesLoadedAt.current = Date.now();
+        setTableChoices({ floors: floorData.floors || [], tables: Array.isArray(tables) ? tables : [] });
+      })
+      .catch((error) => {
+        console.error("Error loading tables:", error);
+        // A failed refresh keeps the list staff already have.
+        setTableChoices((current) => current || { floors: [], tables: [] });
+      })
+      .finally(() => {
+        tablesRequest.current = null;
+      });
+  }, [token]);
+
+  useEffect(() => {
+    loadTableChoices();
+  }, [loadTableChoices]);
+
+  // Picks up tables added or renamed since the POS opened, just before staff open the list.
+  const refreshTableChoices = () => {
+    if (Date.now() - tablesLoadedAt.current > 5000) loadTableChoices();
+  };
+
+  const hasTableList = Boolean(tableChoices?.tables.length);
+
+  useEffect(() => {
+    if (!tableChoices) return;
+    if (!hasTableList) {
+      setTableId(null);
+      setTableNumber((current) => current || "A1");
+      return;
+    }
+    if (tableId) {
+      // Follow a rename; if the table was deleted, make staff pick again rather than guess.
+      const selected = tableChoices.tables.find((t) => String(t._id) === tableId);
+      if (selected) setTableNumber(selected.tableNumber);
+      else {
+        setTableId(null);
+        setTableNumber("");
+      }
+      return;
+    }
+    // An edited order that only knows its table name: select it if the name is unique.
+    if (!tableId && tableNumber) {
+      const matches = tableChoices.tables.filter((t) => t.tableNumber === tableNumber);
+      if (matches.length === 1) setTableId(String(matches[0]._id));
+    }
+  }, [tableChoices]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const selectTable = (table) => {
+    setTableId(table ? String(table._id) : null);
+    setTableNumber(table ? table.tableNumber : "");
+  };
+
+  const tablePicker = (className) => (
+    <TableSelect
+      floors={tableChoices?.floors || []}
+      tables={tableChoices?.tables || []}
+      value={tableId}
+      legacyName={tableNumber}
+      onChange={selectTable}
+      onOpen={refreshTableChoices}
+      loading={!tableChoices}
+      className={className}
+    />
+  );
 
   // ---------- AUTO-DOWNLOAD KOT (PDF) ----------
   const downloadKOT = useCallback(
@@ -283,7 +367,7 @@ useEffect(() => {
       const tableOrRoom =
         order.orderType === "room-service"
           ? order.customerInfo?.room
-          : order.customerInfo?.table || tableNumber;
+          : withFloor(getOrderTableName(order) || tableNumber, order.floorName);
 
       const timeStr = new Date().toLocaleString("en-GB", {
         day: "2-digit",
@@ -489,292 +573,8 @@ useEffect(() => {
   //     [settings, kotPrintSize]
   //   );
 
-  const silentPrintKOT = useCallback(
-    (order) => {
-      if (!order || !order.items || order.items.length === 0) return;
-
-      // console.log(settings.general.restaurantName)
-      // // Dynamic company info from settings
-      // const COMPANY_NAME = settings?.general?.restaurantName || "";
-      // const COMPANY_GST = settings?.general?.gst || "";
-      // const COMPANY_FSSAI = settings?.general?.fssai || "";
-      // const COMPANY_ADDRESS_LINES = settings?.general?.addressLines || ""
-      //          COMPANY INFO – use settings or fallback
-    // ────────────────────────────────────────────────
-    const companyNameMain   = settings?.general?.restaurantName   || "Hotel-POS";
-    const companyAddress    = settings?.general?.address          || "S.NO. 414, VILLAGE-JALISANA, TALUKA-MANDAL, DIST-AHMEDABAD 382130 GUJARAT INDIA";
-    const companyPhone      = settings?.general?.phone            || "951625-62828";
-    const companyGST        = settings?.general?.gst              || "";
-    const COMPANY_FSSAI      = settings?.general?.fssai            || "";
-
-      const formatPrice = (val) => Number(val || 0).toFixed(2);
-
-      const formatDateTime = () => {
-        const date = new Date();
-        const day = String(date.getDate()).padStart(2, "0");
-        const month = String(date.getMonth() + 1).padStart(2, "0");
-        const year = date.getFullYear();
-        let hours = date.getHours();
-        const minutes = String(date.getMinutes()).padStart(2, "0");
-        const ampm = hours >= 12 ? "PM" : "AM";
-        hours = hours % 12 || 12;
-        return `${day}-${month}-${year} ${hours}:${minutes} ${ampm}`;
-      };
-
-      // Dynamic order fields
-      const saleNo =
-        order.saleNo || order.billNumber || order._id?.slice(-10) || "N/A";
-      // const cardNo = order.cardNo || "1078031(0)";
-      const deliveryCallNo =
-        order.deliveryCallNo || order._id?.slice(-2) || "38";
-
-      // 1️⃣ NEW SUBTOTAL — includes each item's own tax
-      const subtotalWithItemTax = order.items.reduce((sum, i) => {
-        const qty = Number(i.quantity || 1);
-        const rate = Number(i.price || 0);
-        const sub = qty * rate;
-
-        const taxPercent = Number(i.tax || 0);
-        const itemTaxAmount = (sub * taxPercent) / 100;
-
-        return sum + sub + itemTaxAmount;
-      }, 0);
-      // Subtotal (before tax)
-      const subtotal = order.items.reduce(
-        (sum, i) => sum + Number(i.price || 0) * Number(i.quantity || 1),
-        0
-      );
-
-      // Item tax total
-      const totalItemTax = order.items.reduce((sum, i) => {
-        const qty = Number(i.quantity || 1);
-        const rate = Number(i.price || 0);
-        const sub = qty * rate;
-        const taxPercent = Number(i.tax || 0);
-        return sum + (sub * taxPercent) / 100;
-      }, 0);
-
-      // Split item tax into CGST/SGST
-      const itemCGST = totalItemTax / 2;
-      const itemSGST = totalItemTax / 2;
-      const itemTaxPercent = order.items.length > 0 ? Number(order.items[0].tax || 0) : 0;
-      const cgstPercent = (itemTaxPercent / 2).toFixed(1);
-      const sgstPercent = (itemTaxPercent / 2).toFixed(1);
-
-      // 2️⃣ Global tax lines (unchanged logic)
-      // const taxLines = taxes.map((tax) => {
-      //   const taxRate = Number(tax.taxRate || 0);
-      //   const amount =
-      //     tax.type === "percentage" ? (subtotal * taxRate) / 100 : taxRate;
-
-      //   return {
-      //     name: tax.name || "Tax",
-      //     rate: taxRate,
-      //     amount,
-      //     isPercentage: tax.type === "percentage",
-      //   };
-      // });
-
-      // 3️⃣ Total global tax
-      // const totalTax = taxLines.reduce((s, t) => s + t.amount, 0);
-
-      // 4️⃣ FINAL GRAND TOTAL
-      const grandTotal = subtotalWithItemTax ;
-
-      //  const taxLines = taxes.map(tax => {
-      //       const taxRate = Number(tax.taxRate || 0);
-      //       const amount = tax.type === "percentage"
-      //         ? (subtotal * taxRate) / 100
-      //         : taxRate;
-
-      //       return {
-      //         name: tax.name || "Tax",
-      //         rate: taxRate,
-      //         amount,
-      //         isPercentage: tax.type === "percentage"
-      //       };
-      //     });
-
-      //     const totalTax = taxLines.reduce((s, t) => s + t.amount, 0);
-      //     const grandTotal = subtotal + totalTax;
-
-      // Items HTML
-      const itemsHTML = order.items
-        .map((i) => {
-          const name = i.name || "Unknown";
-          const qty = Number(i.quantity || 1);
-          const rate = Number(i.price || 0);
-
-          // Use the tax percentage defined on the item itself
-          const itemTaxPercentage = Number(i.tax || 0); // e.g., "5" → 5%
-          const subtotal = rate * qty;
-          const taxAmount = (subtotal * itemTaxPercentage) / 100;
-          const total = subtotal + taxAmount;
-
-          return `
-        <tr>
-          <td style="padding:2px 0;">${name}</td>
-          <td style="text-align:center;">${qty}</td>
-          <td style="text-align:right;">${formatPrice(rate)}</td>
-          <td style="text-align:right;">${formatPrice(taxAmount)}</td>
-          <td style="text-align:right;">${formatPrice(total)}</td>
-        </tr>`;
-        })
-        .join("");
-
-      // Tax Summary HTML (dynamic!)
-      // const taxSummaryHTML = taxLines
-      //   .map((tax) => {
-      //     return `<div><span>${tax.name} @ ${tax.rate}${
-      //       tax.isPercentage ? "%" : ""
-      //     } :</span><span>${formatPrice(tax.amount)}</span></div>`;
-      //   })
-      //   .join("");
-      const taxSummaryHTML = `
-        <div class="tax-summary">
-          <div class="bold">Tax Collection Summary</div>
-          ${totalItemTax > 0 ? `
-            <div class="total"><span>CGST ${cgstPercent > 0 ? `(${cgstPercent}%)` : ''}:</span><span>${formatPrice(itemCGST)}</span></div>
-            <div class="total"><span>SGST ${sgstPercent > 0 ? `(${sgstPercent}%)` : ''}:</span><span>${formatPrice(itemSGST)}</span></div>
-          ` : ''}
-          <div class="border-t border-dashed mt-2 pt-1 font-bold">
-            <div><span>Total Tax:</span><span>${formatPrice(totalItemTax)}</span></div>
-          </div>
-        </div>
-      `;
-
-      const headerHTML = `
-      <div class="center" style="line-height:1.3;border-bottom:1px solid #000; margin-bottom:6px;">
-        <div class="bold" style="font-size:13px;">${companyNameMain}</div>
-        <div style="font-size:10px;">${companyAddress}</div>
-        <div class="center small">☎ ${companyPhone ||settings?.general?.phone} |✉️ ${settings?.general?.email || 'contact@hotel-pos.com'}</div>
-      </div>
-    `;
-      const printHTML = `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8" />
-  <title>GST Invoice - KOT</title>
-  <style>
-    body { font-family: monospace; font-size: 11px; width: 80mm; margin: 0 auto; padding: 5px 8px; line-height: 1.3; }
-    .center { text-align: center; }
-    .bold { font-weight: bold; }
-    .small { font-size: 9px; border-bottom:1px solid #000 }
-    .header-line { margin: 2px 0; }
-    table { width: 100%; border-collapse: collapse; margin-top: 5px; }
-     th { border-bottom: 1px solid #000; }
-    th, td { padding: 1px 0; }
-    th:nth-child(2), td:nth-child(2) { text-align: center; width: 10%; }
-    th:nth-child(3), td:nth-child(3), th:nth-child(4), td:nth-child(4), th:nth-child(5), td:nth-child(5) { text-align: right; width: 15%; }
-    .totals, .tax-summary { margin-top: 4px; border-top: 1px solid #000; padding-top: 2px; }
-    .totals, .gst-summary { margin-top: 4px; border-top: 1px solid #000; padding-top: 2px; }
-    .totals div, .tax-summary div { display: flex; justify-content: space-between; margin: 2px 0; font-size: 10px; }
-    .totals div, .gst-summary div { border-bottom:2px solid #000,margin: 2px 0; font-size: 10px; }
-    .footer { margin-top: 10px; font-size: 9px; text-align: center; line-height: 1.4; }
-  </style>
-</head>
-<body>
-
-   ${headerHTML}
-  <div class="divider"></div>
-
-  <div class="divider"></div>
-  <div class="small">
-    <div>Date : ${formatDateTime()}</div>
-    <div>Sale No : ${saleNo}</div>
-  </div>
-
-  <div class="divider"></div>
-
-  <table>
-    <thead>
-      <tr>
-        <th>Item</th>
-        <th>Qty</th>
-        <th>Rate</th>
-        <th>Tax</th>
-        <th>Total</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${itemsHTML}
-    </tbody>
-  </table>
-
-  <div class="divider"></div>
-
-  <div class="totals">
-    <div>
-      <span>Subtotal :</span>
-      <span>${formatPrice(subtotal)}</span>
-    </div>
-  </div>
-
-  ${totalItemTax > 0 ? `
-    <div class="tax-summary">
-      <div class="bold">Tax Collection Summary</div>
-      <div>
-        <span>CGST (${cgstPercent}%)</span>
-        <span>${formatPrice(itemCGST)}</span>
-      </div>
-      <div>
-        <span>SGST (${sgstPercent}%)</span>
-        <span>${formatPrice(itemSGST)}</span>
-      </div>
-      <div class="divider"></div>
-      <div class="bold">
-        <span>Total Tax :</span>
-        <span>${formatPrice(totalItemTax)}</span>
-      </div>
-    </div>
-  ` : ''}
-
-  <div class="totals">
-    <div>
-      <span>Total :</span>
-      <span>${formatPrice(Math.round(grandTotal))}</span>
-    </div>
-  </div>
-
-  <div class="gst-summary small">
-    <div><span>GST No :</span><span>${COMPANY_GST}</span></div>
-  </div>
-
-  <div class="footer">
-    <div>FSSAI : ${COMPANY_FSSAI}</div>
-    <div>Delivery Call No : ${deliveryCallNo}</div>
-  </div>
-
-</body>
-
-</html>`;
-
-      const iframe = document.createElement("iframe");
-      iframe.style.position = "fixed";
-      iframe.style.right = "0";
-      iframe.style.bottom = "0";
-      iframe.style.width = "0";
-      iframe.style.height = "0";
-      iframe.style.border = "0";
-      document.body.appendChild(iframe);
-
-      iframe.onload = () => {
-        const doc = iframe.contentDocument || iframe.contentWindow.document;
-        doc.open();
-        doc.write(printHTML);
-        doc.close();
-
-        setTimeout(() => {
-          iframe.contentWindow.focus();
-          iframe.contentWindow.print();
-          setTimeout(() => document.body.removeChild(iframe), 1000);
-        }, 600);
-      };
-      iframe.src = "about:blank";
-    },
-    [settings, taxes] // ← Now depends on real taxes!
-  );
+  // Same ticket the Orders screen prints for any order (lib/kot.js).
+  const silentPrintKOT = useCallback((order) => printKot(order, settings), [settings]);
 
   //--------------------------Last Successful Code--------------------------
   // const silentPrintKOT = useCallback(
@@ -1800,6 +1600,11 @@ useEffect(() => {
         return;
       }
 
+      if (orderType === "dine-in" && !tableNumber.trim()) {
+        showAlert("warning", "Table Required", "Select the table for this dine-in order.", [{ text: "OK" }]);
+        return;
+      }
+
       setShowLoader(true);
 
       try {
@@ -1918,8 +1723,10 @@ useEffect(() => {
 
         const orderData = {
           items: cart,
-          customerInfo: { ...customerInfo, table: tableNumber },
-          tableNumber: tableNumber,
+          // Only dine-in orders belong to a table.
+          customerInfo: { ...customerInfo, table: orderType === "dine-in" ? tableNumber : "" },
+          tableNumber: orderType === "dine-in" ? tableNumber : "",
+          tableId: orderType === "dine-in" ? tableId : null,
           orderType,
           paymentMethod,
 
@@ -2032,6 +1839,9 @@ console.log("Push response status:", pushRes.status, pushRes.ok ? "OK" : "Failed
         setDraftOrder(null);
         setIsEditMode(false);
         setEditingOrderId(null);
+        // The next order starts with no table chosen, so the last one can't be reused by accident.
+        setTableId(null);
+        setTableNumber(hasTableList ? "" : "A1");
       } catch (error) {
         console.error("Order error:", error);
         showAlert("error", "Error", "Failed to place order.", [{ text: "OK" }]);
@@ -2130,17 +1940,21 @@ console.log("Push response status:", pushRes.status, pushRes.ok ? "OK" : "Failed
                   className="w-16 h-8 text-center border border-gray-300 rounded bg-orange-100 text-orange-800 font-medium"
                 />
               </div>
-            ) : (
+            ) : orderType === "dine-in" ? (
               <div className="flex items-center space-x-2">
                 <span className="text-sm text-gray-600">Table #</span>
-                <input
-                  type="text"
-                  value={tableNumber}
-                  onChange={(e) => setTableNumber(e.target.value)}
-                  className="w-16 h-8 text-center border border-gray-300 rounded bg-orange-100 text-orange-800 font-medium"
-                />
+                {tableChoices && !hasTableList ? (
+                  <input
+                    type="text"
+                    value={tableNumber}
+                    onChange={(e) => setTableNumber(e.target.value)}
+                    className="w-16 h-8 text-center border border-gray-300 rounded bg-orange-100 text-orange-800 font-medium"
+                  />
+                ) : (
+                  tablePicker("h-8 max-w-[14rem] px-2 border border-gray-300 rounded bg-orange-100 text-orange-800 text-sm font-medium")
+                )}
               </div>
-            )}
+            ) : null}
           </div>
         </div>
       </header>
@@ -2389,7 +2203,7 @@ console.log("Push response status:", pushRes.status, pushRes.ok ? "OK" : "Failed
                       className="w-full px-3 py-1 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-400 placeholder:text-sm text-sm"
                     />
                   )}
-                  {orderType === "dine-in" && (
+                  {orderType === "dine-in" && tableChoices && !hasTableList && (
                     <input
                       type="text"
                       placeholder="Table Number"
@@ -2397,6 +2211,9 @@ console.log("Push response status:", pushRes.status, pushRes.ok ? "OK" : "Failed
                       onChange={(e) => setTableNumber(e.target.value)}
                       className="w-full px-3 py-1 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-400 placeholder:text-sm text-sm"
                     />
+                  )}
+                  {orderType === "dine-in" && (!tableChoices || hasTableList) && (
+                    tablePicker("w-full px-3 py-1 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-400 text-sm bg-white")
                   )}
                 </div>
                 <div className="flex mt-3 justify-between items-center space-x-2">
@@ -2714,7 +2531,8 @@ console.log("Push response status:", pushRes.status, pushRes.ok ? "OK" : "Failed
                       setDraftOrder(null);
                       setPartialAlerts(null);
                       setManualKOTOrder(null);
-                      setTableNumber("A1");
+                      setTableNumber(hasTableList ? "" : "A1");
+                      setTableId(null);
                       setOrderType("dine-in");
                       setPaymentMethod("cash");
                     }}

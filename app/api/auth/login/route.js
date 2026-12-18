@@ -11,36 +11,32 @@ const EXPIRY = 1 * 24 * 60 * 60; // 1 day in seconds
 export async function POST(request) {
   try {
     const { email, password, role } = await request.json();
+    if (typeof email !== "string" || typeof password !== "string") {
+      return NextResponse.json({ error: "Invalid credentials" }, { status: 401 });
+    }
     const db = await getDatabase();
 
     let user = null;
 
     if (role === "superadmin") {
-      const SUPER_EMAIL = "superadmin@hotel.com";
-      const SUPER_PASS = "superadmin@2024";
-
-      if (email === SUPER_EMAIL && password === SUPER_PASS) {
-        user = { _id: "superadmin", name: "Super Admin", email, role: "superadmin", permissions: ["*"], isSuperAdmin: true };
-      } else {
-        const admin = await db.collection("superadmin").findOne({ email });
-        if (admin) {
-          const check = verifyPassword(password, admin.password);
-          if (check.valid) {
-            user = {
-              _id: admin._id.toString(),
-              name: admin.name,
-              email,
-              role: "superadmin",
-              permissions: admin.permissions || ["*"],
-              isSuperAdmin: true,
-              status: admin.status || "active",
-            };
-            if (check.needsUpgrade) {
-              db.collection("superadmin").updateOne(
-                { _id: admin._id },
-                { $set: { password: hashPassword(password), updatedAt: new Date() } }
-              ).catch(() => {});
-            }
+      const admin = await db.collection("superadmin").findOne({ email });
+      if (admin) {
+        const check = verifyPassword(password, admin.password);
+        if (check.valid) {
+          user = {
+            _id: admin._id.toString(),
+            name: admin.name,
+            email,
+            role: "superadmin",
+            permissions: admin.permissions || ["*"],
+            isSuperAdmin: true,
+            status: admin.status || "active",
+          };
+          if (check.needsUpgrade) {
+            db.collection("superadmin").updateOne(
+              { _id: admin._id },
+              { $set: { password: hashPassword(password), updatedAt: new Date() } }
+            ).catch(() => {});
           }
         }
       }

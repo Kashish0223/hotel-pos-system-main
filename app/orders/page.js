@@ -9,6 +9,10 @@ import ProtectedRoute from "@/components/ProtectedRoute"
 import { useAuthToken } from "@/lib/useAuthToken";
 import { useCallback } from "react";
 import { useAlert } from "@/context/AlertContext";
+import { getOrderTableLabel, getOrderTableName, withFloor } from "@/lib/tables/labels";
+import { printKot } from "@/lib/kot";
+import PaymentBreakdown from "@/components/finance/PaymentBreakdown";
+import { describeTenders, isSplitPayment } from "@/lib/finance/tenders";
  
 export default function OrderManagement() {
   const { user, loading: authLoading, hasPermission } = useAuth()
@@ -352,6 +356,23 @@ export default function OrderManagement() {
   };
 
   // const handlePrint = () => setTimeout(() => window.print(), 100);
+
+  // Kitchen ticket for any order, including guest QR orders. Restaurant
+  // details for the header are fetched on the first print and reused.
+  const kotSettings = useRef(null);
+  const printOrderKot = async (order) => {
+    if (!kotSettings.current) {
+      try {
+        const res = await fetch("/api/settings", { headers: { Authorization: `Bearer ${token}` } });
+        if (res.ok) kotSettings.current = await res.json();
+      } catch (error) {
+        console.error("Error fetching settings for KOT:", error);
+      }
+    }
+    if (!printKot(order, kotSettings.current)) {
+      showAlert("warning", "Nothing to print", "This order has no items.", [{ text: "OK" }]);
+    }
+  };
 
       const printBill = () => {
   const printContent = document.getElementById("bill-content");
@@ -825,7 +846,7 @@ export default function OrderManagement() {
                           {order.orderType === "room-service"
                             ? `Room ${order.customerInfo?.room || "—"}`
                             : order.orderType === "dine-in" || ""
-                            ? `Table ${order.customerInfo?.table || order.customerInfo?.tableNumber || order.tableNumber || order.table || "—"}`
+                            ? getOrderTableLabel(order) || "Table —"
                             : "Takeaway"}
                           {/* {order.customerInfo?.table || (order.orderType === "room-service" ? `Room ${order.customerInfo?.room}` : "Takeaway")} */}
                         </td>
@@ -849,6 +870,14 @@ export default function OrderManagement() {
                           </span>
                         </td>
                         <td className="px-6 py-4 whitespace-nowrap">
+                          {isSplitPayment(order.paymentBreakdown) ? (
+                            <div data-testid="order-split">
+                              <span className="px-2 py-0 inline-flex text-xs leading-5 font-medium rounded-xl bg-orange-100 text-orange-800">
+                                Split
+                              </span>
+                              <div className="mt-0.5 text-[11px] text-gray-600">{describeTenders(order.paymentBreakdown)}</div>
+                            </div>
+                          ) : (
                           <span
                             className={`px-2 py-0 inline-flex text-xs leading-5 text-xs font-medium rounded-xl ${getPaymentMethodColor(
                               order.paymentMethod
@@ -857,6 +886,7 @@ export default function OrderManagement() {
                             {order.paymentMethod?.charAt(0).toUpperCase() +
                               order.paymentMethod?.slice(1) || "Pending"}
                           </span>
+                          )}
                         </td>
 
                         <td className="px-6 py-4 whitespace-nowrap text-xs text-gray-500">
@@ -1068,7 +1098,7 @@ export default function OrderManagement() {
                           <p className="text-xs font-medium">
                             {selectedOrder.orderType === "room-service"
                               ? selectedOrder.customerInfo?.room
-                              : selectedOrder.customerInfo?.table || "Takeaway"}
+                              : withFloor(getOrderTableName(selectedOrder), selectedOrder.floorName) || "Takeaway"}
                           </p>
                         </div>
                       </div>
@@ -1108,9 +1138,13 @@ export default function OrderManagement() {
                             Payment Method
                           </p>
                         
+                          {selectedOrder.paymentBreakdown?.length > 0 ? (
+                            <PaymentBreakdown payments={selectedOrder.paymentBreakdown} title={null} className="text-xs" />
+                          ) : (
                           <p className="text-xs font-medium">
                             {selectedOrder.paymentMethod || "None"}
                           </p>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1418,6 +1452,12 @@ export default function OrderManagement() {
                   >
                     Edit Order
                   </Link> */}
+                  <button
+                    onClick={() => printOrderKot(selectedOrder)}
+                    className="px-4 py-2 bg-orange-500 text-white rounded hover:bg-orange-600 text-xs font-medium"
+                  >
+                    Print KOT
+                  </button>
                   <button
                     // onClick={() => {
                     //   // Print functionality would go here

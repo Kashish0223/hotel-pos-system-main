@@ -1,12 +1,6 @@
-import { findDocuments, insertDocument } from "@/lib/db-config";
-import { ROLE_PERMISSIONS } from "@/lib/rbac";
-import { jwtVerify } from "jose";
-import { headers } from "next/headers";
-
-const secret = new TextEncoder().encode(process.env.JWT_SECRET);
-
-const canManagePermissions = (role, isSuperAdmin) =>
-  role === "superadmin" || isSuperAdmin;
+import { findDocuments, getDatabase } from "@/lib/db-config";
+import { createTable, ensureTableIndexes } from "@/lib/tables/floors";
+import { authErrorResponse, invalidBodyResponse, readJsonBody, requireStaff } from "@/lib/tables/route-auth";
 
 export async function GET(request) {
   try {
@@ -53,79 +47,17 @@ export async function GET(request) {
 }
 
 export async function POST(request) {
+  const auth = await requireStaff("add_table");
+  if (!auth.authorized) return authErrorResponse(auth);
+
+  const body = await readJsonBody(request);
+  if (!body) return invalidBodyResponse();
+
   try {
-      // 🔐 Decode JWT
-         const headerList = await headers();
-        const authHeader = headerList.get("Authorization");
-    
-        if (!authHeader || !authHeader.startsWith("Bearer ")) {
-          return Response.json({ error: "No token provided" }, { status: 401 });
-        }
-    
-        const token = authHeader.split("Bearer ")[1];
-        let payload;
-        try {
-          const verified = await jwtVerify(token, secret);
-          payload = verified.payload;
-        } catch (e) {
-          console.error("JWT verification failed:", e);
-          return Response.json(
-            { error: "Invalid or expired token" },
-            { status: 401 }
-          );
-        }
-    
-        const tokenRole = payload.role;
-        const tokenPermissions = Array.isArray(payload.permissions)
-          ? payload.permissions
-          : [];
-        const isSuperAdmin = payload.isSuperAdmin || false;
-    
-        if (!tokenRole)
-          return Response.json(
-            { error: "Invalid token (missing role)" },
-            { status: 401 }
-          );
-    
-    const data = await request.json();
-     // Validate requested permissions (only if not SuperAdmin)
-        if (!(tokenRole === "superadmin" || isSuperAdmin)) {
-          const requestedPermissions = Array.isArray(data.permissions)
-            ? data.permissions
-            : [];
-          const forbidden = requestedPermissions.filter(
-            (p) => !tokenPermissions.includes(p)
-          );
-          if (forbidden.length > 0) {
-            return Response.json(
-              {
-                error: `Permission mismatch: You don't have permission: ${forbidden.join(
-                  ", "
-                )}`,
-              },
-              { status: 403 }
-            );
-          }
-        }
-    
-        // Assign default permissions
-        const defaultPermissions = ROLE_PERMISSIONS[data.role] || [];
-        let finalPermissions = defaultPermissions.filter((p) => p !== "*");
-    
-        // Merge custom permissions if allowed
-        if (Array.isArray(data.permissions) && data.permissions.length > 0) {
-          if (!canManagePermissions(tokenRole, isSuperAdmin)) {
-            return Response.json(
-              { error: "Only SuperAdmin can assign or modify permissions" },
-              { status: 403 }
-            );
-          }
-          finalPermissions = [
-            ...new Set([...finalPermissions, ...data.permissions]),
-          ];
-        }
-    const result = await insertDocument("tables", data);
-    return Response.json({ success: true, id: result.insertedId });
+    const db = await getDatabase();
+    await ensureTableIndexes(db);
+    const { status, body: result } = await createTable(db, body, auth.user.id);
+    return Response.json(result, { status });
   } catch (error) {
     return Response.json({ error: "Failed to create table" }, { status: 500 });
   }

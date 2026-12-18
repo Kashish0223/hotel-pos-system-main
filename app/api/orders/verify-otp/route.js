@@ -6,6 +6,7 @@ import { emitEvent } from "@/lib/events";
 import { SignJWT } from 'jose';
 import { ObjectId } from "mongodb";
 import { sendPushToAuthorizedUsers } from "@/lib/sendPushNotification";
+import { orderTableFields } from "@/lib/tables/floors";
 
 const secret = new TextEncoder().encode(process.env.JWT_SECRET);
 
@@ -259,7 +260,9 @@ export async function POST(request) {
       createdAt: new Date(),
       updatedAt: new Date(),
       partialOrder: true,
-      billPay:false
+      billPay:false,
+      // Scanned QR: take the table name and floor from the saved table record.
+      ...(await orderTableFields(db, otpRecord.tableId)),
     };
 
     const orderResult = await db.collection("orders").insertOne(orderData);

@@ -4,7 +4,7 @@ import { requireFinanceAuth } from "@/lib/finance/guards";
 import { toPaise, formatINR, roundHalfUp } from "@/lib/finance/money";
 import { getNextAtomicSequence } from "@/lib/finance/sequence";
 import { recordAuditEvent } from "@/lib/finance/audit";
-import { withIdempotency } from "@/lib/finance/idempotency";
+import { idempotencyResponse, withIdempotency } from "@/lib/finance/idempotency";
 
 export const CREDIT_NOTE_REASONS = [
   { code: "guest_satisfaction", label: "Guest Satisfaction / Service Recovery" },
@@ -30,7 +30,7 @@ export async function POST(request) {
     const body = await request.json();
     const idempotencyKey = request.headers.get("x-idempotency-key");
 
-    return withIdempotency(idempotencyKey, body, async () => {
+    const result = await withIdempotency(idempotencyKey, body, async () => {
       const db = await getDatabase();
       const invoiceIdStr = body.invoiceId || body.billId;
 
@@ -303,6 +303,7 @@ export async function POST(request) {
         }
       };
     });
+    return idempotencyResponse(result);
 
   } catch (error) {
     console.error("POST /api/finance/credit-notes error:", error);

@@ -901,6 +901,8 @@ hasPermission(user,"manage_orders") && (
       customerInfo: customerInfo,
       orderType: orderType,
       tableNumber: customerInfo.table || tableNumber || "",
+      // Keep the exact table (and its floor) unless the name was changed here.
+      tableId: order?.tableId && (customerInfo.table || "") === (order.tableNumber || "") ? order.tableId : null,
       // paymentMethod: data.paymentMethod || "pending",
     };
 

@@ -4,7 +4,7 @@ import { requireFinanceAuth } from "@/lib/finance/guards";
 import { toPaise, formatINR } from "@/lib/finance/money.js";
 import { getNextAtomicSequence } from "@/lib/finance/sequence.js";
 import { recordAuditEvent } from "@/lib/finance/audit.js";
-import { withIdempotency } from "@/lib/finance/idempotency.js";
+import { idempotencyResponse, withIdempotency } from "@/lib/finance/idempotency.js";
 import {
   CASH_MOVEMENT_TYPES,
   MOVEMENT_REASON_CODES
@@ -24,7 +24,7 @@ export async function POST(request) {
     const body = await request.json();
     const idempotencyKey = request.headers.get("x-idempotency-key");
 
-    return withIdempotency(idempotencyKey, body, async () => {
+    const result = await withIdempotency(idempotencyKey, body, async () => {
       const db = await getDatabase();
       const sessionIdStr = body.sessionId;
 
@@ -131,6 +131,7 @@ export async function POST(request) {
         }
       };
     });
+    return idempotencyResponse(result);
 
   } catch (error) {
     console.error("POST /api/finance/sessions/movements error:", error);

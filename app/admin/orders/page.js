@@ -4,6 +4,7 @@ import { useState, useEffect } from "react"
 import { useAuth } from "@/lib/auth"
 import ProtectedRoute from "@/components/ProtectedRoute"
 import { useAuthToken } from "@/lib/useAuthToken";
+import { compareTableNames, tableLabel, withFloor } from "@/lib/tables/labels";
 export default function AdminOrdersManagement() {
   const { user } = useAuth()
   const [orders, setOrders] = useState([])
@@ -52,7 +53,7 @@ export default function AdminOrdersManagement() {
 
     // Table filter
     if (tableFilter !== "all") {
-      filtered = filtered.filter((order) => order.tableNumber === tableFilter)
+      filtered = filtered.filter((order) => withFloor(order.tableNumber, order.floorName) === tableFilter)
     }
 
     // Date filter
@@ -123,8 +124,9 @@ export default function AdminOrdersManagement() {
   }
 
   const getUniqueTableNumbers = () => {
-    const tables = [...new Set(orders.map((order) => order.tableNumber).filter(Boolean))]
-    return tables.sort()
+    // Same table name on two floors are different tables.
+    const tables = [...new Set(orders.map((order) => withFloor(order.tableNumber, order.floorName)).filter(Boolean))]
+    return tables.sort(compareTableNames)
   }
 
   if (loading) {
@@ -189,7 +191,7 @@ export default function AdminOrdersManagement() {
                   <option value="all">All Tables</option>
                   {getUniqueTableNumbers().map((table) => (
                     <option key={table} value={table}>
-                      Table {table}
+                      {table}
                     </option>
                   ))}
                 </select>
@@ -287,7 +289,7 @@ export default function AdminOrdersManagement() {
                           d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"
                         />
                       </svg>
-                      Table {order.tableNumber}
+                      {tableLabel(order.tableNumber, order.floorName)}
                     </div>
                   )}
 

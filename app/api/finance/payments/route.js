@@ -4,7 +4,8 @@ import { requireFinanceAuth } from "@/lib/finance/guards";
 import { toPaise, formatINR } from "@/lib/finance/money";
 import { getNextAtomicSequence } from "@/lib/finance/sequence";
 import { recordAuditEvent } from "@/lib/finance/audit";
-import { withIdempotency } from "@/lib/finance/idempotency";
+import { idempotencyResponse, withIdempotency } from "@/lib/finance/idempotency";
+import { normalizeTender, paymentMethodLabel, tenderTotals, validateTenders } from "@/lib/finance/tenders";
 
 /**
  * POST /api/finance/payments
@@ -21,7 +22,7 @@ export async function POST(request) {
     const body = await request.json();
     const idempotencyKey = request.headers.get("x-idempotency-key");
 
-    return withIdempotency(idempotencyKey, body, async () => {
+    const result = await withIdempotency(idempotencyKey, body, async () => {
       const db = await getDatabase();
       const invoiceIdStr = body.invoiceId || body.billId;
 
@@ -64,10 +65,9 @@ export async function POST(request) {
       if (Array.isArray(body.tenders) && body.tenders.length > 0) {
         rawTenders = body.tenders;
       } else if (body.paymentMethod) {
-        const amtPaise = body.amount !== undefined ? toPaise(body.amount) : currentBalanceDuePaise;
         rawTenders = [{
-          method: String(body.paymentMethod).toLowerCase(),
-          amountPaise: amtPaise,
+          method: body.paymentMethod,
+          ...(body.amount !== undefined ? { amount: body.amount } : { amountPaise: currentBalanceDuePaise }),
           referenceNumber: body.referenceNumber || body.transactionId || null,
           details: body.tenderDetails || null
         }];
@@ -78,38 +78,17 @@ export async function POST(request) {
         };
       }
 
-      // Validate tender amounts
-      let totalTenderedPaise = 0;
-      const validatedTenders = [];
-
-      for (const t of rawTenders) {
-        const tenderPaise = t.amountPaise !== undefined ? Math.round(t.amountPaise) : toPaise(t.amount || 0);
-        if (tenderPaise <= 0) {
-          return {
-            statusCode: 400,
-            body: { error: `Invalid tender amount: ${tenderPaise} paise` }
-          };
-        }
-        totalTenderedPaise += tenderPaise;
-        validatedTenders.push({
-          method: String(t.method || "cash").toLowerCase(),
-          amountPaise: tenderPaise,
-          referenceNumber: t.referenceNumber || null,
-          details: t.details || null
-        });
-      }
-
-      // Prevent over-payment beyond remaining balance due
-      if (totalTenderedPaise > currentBalanceDuePaise) {
+      // Same rules as the payment screen: known methods, positive amounts,
+      // and never more than the bill still owes.
+      const checked = validateTenders(rawTenders, currentBalanceDuePaise);
+      if (checked.error) {
         return {
           statusCode: 400,
-          body: {
-            error: `Payment amount (₹${formatINR(totalTenderedPaise)}) exceeds balance due (₹${formatINR(currentBalanceDuePaise)})`,
-            balanceDuePaise: currentBalanceDuePaise,
-            tenderedPaise: totalTenderedPaise
-          }
+          body: { error: checked.error, balanceDuePaise: currentBalanceDuePaise }
         };
       }
+      const validatedTenders = checked.tenders;
+      const totalTenderedPaise = checked.totalPaise;
 
       // Generate receipts and insert payment records
       const now = new Date();
@@ -149,11 +128,12 @@ export async function POST(request) {
       const isPaidInFull = newBalanceDuePaise === 0;
       const newPaymentStatus = isPaidInFull ? "paid" : "partially_paid";
 
-      // Build primary payment method label (e.g. "split: cash, upi" or "cash")
-      const paymentMethodsUsed = Array.from(new Set(createdPayments.map(p => p.tender))).join(", ");
-      const finalPaymentMethod = validatedTenders.length > 1
-        ? `Split (${paymentMethodsUsed})`
-        : validatedTenders[0].method;
+      // "cash", or "Split (upi, cash)" once the bill has been paid with several
+      // methods, counting earlier part-payments too.
+      const finalPaymentMethod = paymentMethodLabel([
+        ...(invoice.paymentsList || []).map((p) => ({ method: normalizeTender(p.tender) || p.tender })),
+        ...validatedTenders,
+      ]);
 
       // Update invoice document
       const updateFields = {
@@ -184,6 +164,7 @@ export async function POST(request) {
                 amountPaise: p.amountPaise,
                 amount: formatINR(p.amountPaise),
                 referenceNumber: p.referenceNumber,
+                tenderDetails: p.tenderDetails || null,
                 recordedAt: p.recordedAt
               }))
             }
@@ -200,6 +181,8 @@ export async function POST(request) {
             $set: {
               paymentStatus: newPaymentStatus,
               paymentMethod: finalPaymentMethod,
+              // Bill-level amount per method, so order screens can show "UPI ₹1000 + Cash ₹600".
+              paymentBreakdown: tenderTotals([...(invoice.paymentsList || []), ...createdPayments]),
               billPay: isPaidInFull,
               updatedAt: now
             }
@@ -234,11 +217,13 @@ export async function POST(request) {
           balanceDuePaise: newBalanceDuePaise,
           balanceDue: formatINR(newBalanceDuePaise),
           paymentStatus: newPaymentStatus,
+          paymentMethod: finalPaymentMethod,
           isSettled: isPaidInFull,
           receipts: createdPayments
         }
       };
     });
+    return idempotencyResponse(result);
 
   } catch (error) {
     console.error("POST /api/finance/payments error:", error);

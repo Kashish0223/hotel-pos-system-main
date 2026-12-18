@@ -7,6 +7,7 @@ import { jwtVerify } from "jose";
 import {headers} from "next/headers";
 
 import { sendPushToAuthorizedUsers } from "@/lib/sendPushNotification";
+import { orderTableFields } from "@/lib/tables/floors";
 
 const secret = new TextEncoder().encode(process.env.JWT_SECRET);
 
@@ -71,7 +72,11 @@ const canManagePermissions = (role, isSuperAdmin) =>
             query.status = { $in: statusArray };
           }
 
-          if (tableNumber) {
+          // A scanned QR identifies the exact table; names can repeat across floors.
+          const tableId = searchParams.get("tableId");
+          if (tableId && ObjectId.isValid(tableId)) {
+            query.tableId = new ObjectId(tableId);
+          } else if (tableNumber) {
             query.tableNumber = tableNumber;
           }
 
@@ -91,6 +96,9 @@ const canManagePermissions = (role, isSuperAdmin) =>
               taxAmount: 1,
               taxes: 1,
               tableNumber:1,
+              tableId: 1,
+              floorName: 1,
+              paymentBreakdown: 1,
               totalTaxAmount: 1,
               orderType: 1,
               paymentMethod: 1,
@@ -257,6 +265,12 @@ const canManagePermissions = (role, isSuperAdmin) =>
           orderType: 1,
           paymentMethod: 1,
           customerInfo: 1,
+          tableNumber: 1,
+          tableId: 1,
+          floorName: 1,
+          billed: 1,
+          billId: 1,
+          paymentBreakdown: 1,
           billPay: 1,
           "items._id": 1,
           "items.name": 1,
@@ -312,6 +326,7 @@ const canManagePermissions = (role, isSuperAdmin) =>
     source = "qr-code",
     tableNumber,
     table,
+    tableId,
     paymentMethod,
     isFinalConfirm,
     orderId: clientOrderId,
@@ -547,6 +562,13 @@ const canManagePermissions = (role, isSuperAdmin) =>
       partialOrder: partialAlerts.length > 0,
       billPay: false,
     };
+
+    // Table picked from the POS list: name and floor come from the table record.
+    const tableLink = await orderTableFields(db, typeof tableId === "string" ? tableId : null);
+    if (tableLink.tableId) {
+      Object.assign(orderDoc, tableLink);
+      orderDoc.customerInfo = { ...orderDoc.customerInfo, table: tableLink.tableNumber };
+    }
 
     const result = await db.collection("orders").insertOne(orderDoc);
     orderIdObj = result.insertedId;

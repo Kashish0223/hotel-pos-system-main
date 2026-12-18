@@ -2,6 +2,8 @@ import clientPromise from "@/lib/mongodb"
 import { ObjectId } from "mongodb"
 import { jwtVerify } from "jose"
 import { headers } from "next/headers"
+import { toPaise } from "@/lib/finance/money"
+import { normalizeTender, paymentMethodLabel, tenderTotals } from "@/lib/finance/tenders"
 
 const secret = new TextEncoder().encode(process.env.JWT_SECRET)
 
@@ -170,6 +172,27 @@ if ((billType === "expenses" && !expenseId) || (billType !== "expenses" && !bill
         return Response.json({ error: "Bill not found or already paid" }, { status: 404 });
       }
 
+      // Quick settle pays what is still due, in one method. Earlier
+      // part-payments (e.g. ₹1000 by UPI) are not charged a second time.
+      const tender = normalizeTender(paymentMethod);
+      if (!tender) {
+        return Response.json({ error: `Unknown payment method "${paymentMethod}". Use cash, UPI or card.` }, { status: 400 });
+      }
+      const billTotalPaise = bill.grandTotalPaise !== undefined
+        ? Math.round(bill.grandTotalPaise)
+        : toPaise(bill.totalAmount || bill.grandTotal || 0);
+      const paidSoFarPaise = (bill.paymentsList || []).reduce((sum, p) => sum + Number(p.amountPaise || 0), 0);
+      const dueNowPaise = bill.balanceDuePaise !== undefined
+        ? Math.round(bill.balanceDuePaise)
+        : Math.max(0, billTotalPaise - paidSoFarPaise);
+      if (dueNowPaise <= 0) {
+        return Response.json({ error: "This bill is already fully paid" }, { status: 409 });
+      }
+      const methodLabel = paymentMethodLabel([
+        ...(bill.paymentsList || []).map((p) => ({ method: normalizeTender(p.tender) || p.tender })),
+        { method: tender },
+      ]);
+
       const orderIds = bill.orderIds || (bill.orderId ? [new ObjectId(bill.orderId)] : []);
       const totalAmount = parseFloat(bill.totalAmount || bill.grandTotal || 0);
 
@@ -180,8 +203,9 @@ if ((billType === "expenses" && !expenseId) || (billType !== "expenses" && !bill
         orderNumber: bill.billNumber || bill.orderNumber,
         orderType: bill.orderType,
         settlementNo: settlement_sequence,
-        paymentMethod,
+        paymentMethod: tender,
         totalAmount,
+        amountPaidPaise: dueNowPaise,
         customerInfo: [bill.customerName, bill.customerPhone, bill.customerRoom, bill.customerTable],
         tableNumber: bill.customerTable,
         settledAt: new Date(),
@@ -195,9 +219,9 @@ if ((billType === "expenses" && !expenseId) || (billType !== "expenses" && !bill
         invoiceId: objectId,
         invoiceNumber: bill.billNumber,
         orderIds,
-        amountPaise: Math.round(totalAmount * 100),
-        amountRupees: totalAmount.toFixed(2),
-        tender: String(paymentMethod).toLowerCase(),
+        amountPaise: dueNowPaise,
+        amountRupees: (dueNowPaise / 100).toFixed(2),
+        tender,
         recordedBy: payload.email || payload.sub || "staff",
         recordedAt: new Date(),
         createdAt: new Date()
@@ -208,7 +232,8 @@ if ((billType === "expenses" && !expenseId) || (billType !== "expenses" && !bill
         { _id: { $in: orderIds } },
         {
           $set: {
-            paymentMethod,
+            paymentMethod: methodLabel,
+            paymentBreakdown: tenderTotals([...(bill.paymentsList || []), { tender, amountPaise: dueNowPaise }]),
             paymentStatus: "paid",
             settled: true,
             billPay: true,
@@ -228,10 +253,20 @@ if ((billType === "expenses" && !expenseId) || (billType !== "expenses" && !bill
             balanceDuePaise: 0,
             billSettled: true,
             settledAt: new Date(),
-            paymentMethod,
+            paymentMethod: methodLabel,
             isSettled: true,
             billPay: true,
             settlementNo: settlement_sequence,
+          },
+          $push: {
+            paymentsList: {
+              receiptNumber: settlement_sequence,
+              tender,
+              amountPaise: dueNowPaise,
+              amount: (dueNowPaise / 100).toFixed(2),
+              referenceNumber: null,
+              recordedAt: new Date(),
+            },
           },
         }
       );
@@ -248,6 +283,8 @@ if ((billType === "expenses" && !expenseId) || (billType !== "expenses" && !bill
         success: true,
         settlementNo: settlement_sequence,
         billId,
+        amountPaidPaise: dueNowPaise,
+        paymentMethod: methodLabel,
         message: "Bill settled successfully",
         // orderType: orderType,
         orderUpdateCount: orderUpdateResult.modifiedCount,

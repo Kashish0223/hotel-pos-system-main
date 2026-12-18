@@ -1,6 +1,7 @@
 import { getDatabase } from "@/lib/db-config";
 import { SignJWT } from "jose";
 import { NextResponse } from "next/server";
+import { verifyPassword, hashPassword } from "@/lib/finance/security";
 
 const secret = new TextEncoder().encode(process.env.JWT_SECRET);
 
@@ -45,40 +46,40 @@ export async function POST(request) {
   try {
     const { email, password } = await request.json();
 
-    const SUPER_ADMIN_EMAIL = "superadmin@hotel.com";
-    const SUPER_ADMIN_PASSWORD = "superadmin@2024";
-
-    let userData;
-
-    if (email === SUPER_ADMIN_EMAIL && password === SUPER_ADMIN_PASSWORD) {
-      userData = {
-        id: "superadmin",
-        name: "Hotel Admin",
-        email: SUPER_ADMIN_EMAIL,
-        role: "superadmin",
-        permissions: ["*"],
-        isSuperAdmin: true,
-      };
-    } else {
-      const db = await getDatabase();
-      const superadmin = await db.collection("superadmin").findOne({ email });
-
-      if (!superadmin || superadmin.password !== password) {
-        return NextResponse.json(
-          { error: "Invalid super admin credentials" },
-          { status: 401 }
-        );
-      }
-
-      userData = {
-        id: superadmin._id.toString(),
-        name: superadmin.name,
-        email: superadmin.email,
-        role: superadmin.role,
-        permissions: superadmin.permissions || ["*"],
-        isSuperAdmin: true,
-      };
+    if (typeof email !== "string" || typeof password !== "string") {
+      return NextResponse.json(
+        { error: "Invalid super admin credentials" },
+        { status: 401 }
+      );
     }
+
+    const db = await getDatabase();
+    const superadmin = await db.collection("superadmin").findOne({ email });
+    const check = verifyPassword(password, superadmin?.password);
+
+    if (!superadmin || !check.valid) {
+      return NextResponse.json(
+        { error: "Invalid super admin credentials" },
+        { status: 401 }
+      );
+    }
+
+    // Seamlessly upgrade legacy plaintext password to secure hash
+    if (check.needsUpgrade) {
+      db.collection("superadmin").updateOne(
+        { _id: superadmin._id },
+        { $set: { password: hashPassword(password), updatedAt: new Date() } }
+      ).catch(() => {});
+    }
+
+    const userData = {
+      id: superadmin._id.toString(),
+      name: superadmin.name,
+      email: superadmin.email,
+      role: superadmin.role,
+      permissions: superadmin.permissions || ["*"],
+      isSuperAdmin: true,
+    };
 
     // 🔥 Create JWT
     const token = await new SignJWT({

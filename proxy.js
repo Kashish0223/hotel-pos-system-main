@@ -3,8 +3,107 @@ import { jwtVerify } from "jose";
 
 const secret = new TextEncoder().encode(process.env.JWT_SECRET);
 
+// ---------------------------------------------------------------------------
+// API gate
+// Every /api route needs a valid session unless it is listed below. Handlers
+// keep their own role checks; this only guarantees that nothing under /api is
+// reachable anonymously by accident.
+// ---------------------------------------------------------------------------
+const PUBLIC_API = [
+  { methods: ["POST"], path: /^\/api\/auth\/(login|superadmin|logout)$/ },
+  { methods: ["GET"], path: /^\/api\/(settings|categories|menu|menu\/pag)$/ },
+  { methods: ["GET"], path: /^\/api\/tables\/resolve$/ },
+  { methods: ["POST"], path: /^\/api\/feedback$/ },
+  { methods: ["POST"], path: /^\/api\/(customers|orders)\/(send-otp|verify-otp)$/ },
+];
+
+// Guest order history is always scoped to one table or one email, never "everything".
+const isGuestHistory = (url) =>
+  url.searchParams.get("history") === "true" &&
+  Boolean(
+    url.searchParams.get("tableId") ||
+      url.searchParams.get("tableNumber") ||
+      url.searchParams.get("email")
+  );
+
+// Guest QR ordering calls these without a session. Opt in with
+// GUEST_ORDERING=true once OTP email (EMAIL / EMAIL_PASS) is configured.
+const GUEST_API = [
+  { methods: ["GET"], path: /^\/api\/events$/ },
+  { methods: ["GET"], path: /^\/api\/tables$/ },
+  { methods: ["PATCH"], path: /^\/api\/tables\/[^/]+$/ },
+  { methods: ["GET"], path: /^\/api\/orders$/, when: isGuestHistory },
+  { methods: ["POST"], path: /^\/api\/orders$/ },
+];
+
+// Everything a guest (role "customer") token may touch beyond PUBLIC_API.
+const CUSTOMER_API = [
+  ...GUEST_API,
+  { methods: ["POST"], path: /^\/api\/customers\/profile$/ },
+  { methods: ["PUT"], path: /^\/api\/customers\/[^/]+$/ },
+  { methods: ["GET"], path: /^\/api\/orders\/[^/]+$/ },
+  { methods: ["GET"], path: /^\/api\/tables\/[^/]+$/ },
+  { methods: ["GET"], path: /^\/api\/menu\/[^/]+$/ },
+  { methods: ["POST"], path: /^\/api\/push\/(subscribe|unsubscribe)$/ },
+];
+
+const allows = (rules, method, url) =>
+  rules.some(
+    (rule) =>
+      rule.methods.includes(method) &&
+      rule.path.test(url.pathname) &&
+      (!rule.when || rule.when(url))
+  );
+
+async function verifySession(request) {
+  if (!process.env.JWT_SECRET) return null;
+
+  const authHeader = request.headers.get("authorization") || "";
+  const candidates = [
+    authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null,
+    request.cookies.get("hotel_pos_jwt")?.value,
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const { payload } = await jwtVerify(candidate, secret);
+      if (payload.role) return payload;
+    } catch {
+      // try the next credential
+    }
+  }
+  return null;
+}
+
+async function guardApi(request) {
+  const url = request.nextUrl;
+  const method = request.method;
+
+  if (allows(PUBLIC_API, method, url)) return NextResponse.next();
+  if (process.env.GUEST_ORDERING === "true" && allows(GUEST_API, method, url)) {
+    return NextResponse.next();
+  }
+
+  const session = await verifySession(request);
+  if (!session) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  if (session.role === "customer" && !allows(CUSTOMER_API, method, url)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  return NextResponse.next();
+}
+
 export async function proxy(request) {
   const { pathname } = request.nextUrl;
+
+  if (pathname.startsWith("/api/")) {
+    return guardApi(request);
+  }
+
   const token = request.cookies.get("hotel_pos_jwt")?.value;
 
   const accessControl = {
@@ -75,6 +174,7 @@ export async function proxy(request) {
 
 export const config = {
   matcher: [
+    "/api/:path*",
     "/orders",
     "/orders/:path*",
     "/customers",
